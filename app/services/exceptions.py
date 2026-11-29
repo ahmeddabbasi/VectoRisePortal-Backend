@@ -10,6 +10,7 @@ from app.models.exception_record import ExceptionRecord
 from app.models.user import User
 from app.services.audit import AuditService
 from app.services.notifications import NotificationService
+from app.core.time import now_utc
 
 OPEN_STATUSES = ("open", "under_review")
 
@@ -85,7 +86,7 @@ class ExceptionService:
             description=description,
             related_entity_type=related_entity_type,
             related_entity_id=related_entity_id,
-            occurred_at=occurred_at or datetime.utcnow(),
+            occurred_at=occurred_at or now_utc(),
         )
         self.db.add(record)
         self.db.flush()
@@ -101,7 +102,7 @@ class ExceptionService:
         record.status = status
         record.admin_response = admin_response
         record.resolved_by = admin.id
-        record.resolved_at = datetime.utcnow()
+        record.resolved_at = now_utc()
         self.audit.log("exception_resolved", admin, "exception", record.id, previous, {"status": status}, admin_response)
         return record
 

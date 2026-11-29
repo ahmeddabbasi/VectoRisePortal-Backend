@@ -31,3 +31,11 @@ services:
         value: true
       - key: UPLOAD_DIR
         value: /app/uploads
+      - key: BREVO_API_KEY
+        sync: false
+      - key: BREVO_SENDER_EMAIL
+        value: management@vectorise.dev
+      - key: BREVO_SENDER_NAME
+        value: VectoRise
+      - key: PORTAL_PUBLIC_URL
+        value: https://portal.vectorise.dev

@@ -1,6 +1,6 @@
 from datetime import date
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
@@ -17,6 +17,7 @@ from app.services.audit import AuditService
 from app.services.hierarchy import HierarchyService
 from app.services.task_files import purge_expired_task_documents
 from app.services.tasks import TaskService
+from app.core.time import today_pkt
 
 router = APIRouter(prefix="/api/team", tags=["team"])
 
@@ -82,6 +83,123 @@ def assign_task(
     return TaskOut.model_validate(task)
 
 
+@router.post("/reports/{employee_id}/tasks/with-instructions")
+async def assign_task_with_instructions(
+    employee_id: int,
+    title: str = Form(...),
+    due_date: str | None = Form(None),
+    files: list[UploadFile] = File(...),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from app.services.activity_log import ActivityLogService
+    from app.services.task_files import INSTRUCTION_MAX_FILES, limit_instruction_uploads, read_instruction_upload
+
+    HierarchyService(db).require_leads(user, employee_id)
+    uploads = [item for item in files if item.filename]
+    if not uploads or len(uploads) > INSTRUCTION_MAX_FILES:
+        raise HTTPException(status_code=400, detail=f"Attach between 1 and {INSTRUCTION_MAX_FILES} instruction files")
+    limit_instruction_uploads(user.id)
+    prepared = []
+    for upload in uploads:
+        prepared.append(await read_instruction_upload(0, upload))
+    try:
+        task = TaskService(db).create_task(
+            {
+                "title": title,
+                "assigned_employee_id": employee_id,
+                "due_date": date.fromisoformat(due_date) if due_date else None,
+                "priority": "medium",
+                "attachment_count": len(prepared),
+            },
+            user,
+        )
+        rows = []
+        for item in prepared:
+            item["stored_name"] = f"{task.id}_{item['stored_name'].split('_', 1)[-1]}"
+            row = TaskDocument(task_id=task.id, uploaded_by_user_id=user.id, **item)
+            db.add(row)
+            rows.append(row)
+        db.flush()
+        log = ActivityLogService(db)
+        for row in rows:
+            log.document_uploaded(user, task, row)
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="The task and its instruction files were not saved")
+    db.refresh(task)
+    return TaskOut.model_validate(task)
+
+
+@router.post("/tasks/{task_id}/instructions")
+async def add_instructions(
+    task_id: int,
+    files: list[UploadFile] = File(...),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from app.services.activity_log import ActivityLogService
+    from app.services.task_files import INSTRUCTION_MAX_FILES, limit_instruction_uploads, read_instruction_upload
+
+    task = db.get(Task, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    hierarchy = HierarchyService(db)
+    if not hierarchy.can_change_instruction(user, task):
+        raise HTTPException(status_code=403, detail="Only the person who assigned this task can add instructions")
+    existing = db.query(TaskDocument).filter(TaskDocument.task_id == task.id, TaskDocument.kind == "instruction").count()
+    uploads = [item for item in files if item.filename]
+    if not uploads or existing + len(uploads) > INSTRUCTION_MAX_FILES:
+        raise HTTPException(status_code=400, detail=f"A task can have up to {INSTRUCTION_MAX_FILES} instruction files")
+    limit_instruction_uploads(user.id)
+    saved = []
+    try:
+        for upload in uploads:
+            saved.append(await read_instruction_upload(task.id, upload))
+        rows = []
+        for item in saved:
+            row = TaskDocument(task_id=task.id, uploaded_by_user_id=user.id, **item)
+            db.add(row)
+            rows.append(row)
+        db.flush()
+        log = ActivityLogService(db)
+        for row in rows:
+            log.document_uploaded(user, task, row)
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="The task was kept, but the instruction files could not be saved")
+    return {"saved": len(saved)}
+
+
+@router.delete("/tasks/{task_id}/instructions/{document_id}")
+def remove_instruction(
+    task_id: int,
+    document_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from app.services.activity_log import ActivityLogService
+
+    task = db.get(Task, task_id)
+    document = db.get(TaskDocument, document_id)
+    if not task or not document or document.task_id != task.id or document.kind != "instruction":
+        raise HTTPException(status_code=404, detail="That instruction file was not found")
+    if not HierarchyService(db).can_change_instruction(user, task):
+        raise HTTPException(status_code=403, detail="Only the person who assigned this task can remove instructions")
+    ActivityLogService(db).document_removed(task, document.id, document.original_name, "removed", user)
+    db.delete(document)
+    db.commit()
+    return {"status": "removed"}
+
+
 @router.get("/tasks/{task_id}/documents")
 def report_task_documents(task_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     task = db.get(Task, task_id)
@@ -101,6 +219,7 @@ def report_task_documents(task_id: int, user: User = Depends(get_current_user), 
             "size_bytes": doc.size_bytes,
             "created_at": doc.created_at,
             "expires_at": doc.expires_at,
+            "kind": getattr(doc, "kind", "submission"),
             "download_path": f"/api/media/tasks/{doc.stored_name}",
         }
         for doc in docs
@@ -161,4 +280,4 @@ def review_performance(
 
     ActivityLogService(db).performance_review(user, evaluation)
     db.commit()
-    return {"id": evaluation.id, "period_end": str(evaluation.period_end or date.today())}
+    return {"id": evaluation.id, "period_end": str(evaluation.period_end or today_pkt())}

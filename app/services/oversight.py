@@ -1,4 +1,4 @@
-"""Team oversight metrics. Counts come from live tables. Dates are UTC."""
+"""Team oversight metrics. Instants are UTC. Today and date-only fields use Pakistan time."""
 
 from datetime import datetime, time, timedelta
 
@@ -13,6 +13,7 @@ from app.models.task import Task
 from app.models.task_review import TaskReview
 from app.models.team_lead import TeamLeadAssignment
 from app.models.user import User
+from app.core.time import as_utc, as_utc_iso, to_pkt
 from app.services.activity_log import CLOSED_STATUSES, describe, utc_today, utcnow
 from app.services.hierarchy import HierarchyService
 from app.services.settings_service import SettingsService
@@ -155,8 +156,11 @@ def _in_range(column, date_from, date_to):
     return filters
 
 
-def _on_time():
-    completed_day = func.substr(cast(Task.completed_at, String), 1, 10)
+def _on_time(dialect: str = "sqlite"):
+    if dialect == "postgresql":
+        completed_day = func.substr(cast(func.timezone("Asia/Karachi", Task.completed_at), String), 1, 10)
+    else:
+        completed_day = func.substr(func.datetime(Task.completed_at, "+5 hours"), 1, 10)
     due_day = func.substr(cast(Task.due_date, String), 1, 10)
     return and_(Task.status == "completed", Task.due_date.isnot(None), Task.completed_at.isnot(None), completed_day <= due_day)
 
@@ -214,7 +218,40 @@ class OversightService:
             "pending_reviews": pending,
             "inactive_teams": inactive,
             "thresholds": self.thresholds,
-            "timezone": "UTC",
+            "timezone": "Asia/Karachi",
+            **self._attendance_counts(employee_ids),
+        }
+
+    def _attendance_counts(self, employee_ids: list[int]) -> dict:
+        from app.models.attendance_record import AttendanceRecord
+        from app.models.weekly_schedule import WeeklySchedule
+        from app.core.time import today_pkt, week_start_pkt
+
+        today = today_pkt()
+        start = week_start_pkt(today)
+        query = self.db.query(AttendanceRecord).filter(AttendanceRecord.work_date >= start, AttendanceRecord.work_date <= today)
+        if employee_ids is not None:
+            query = query.filter(AttendanceRecord.employee_id.in_(employee_ids or [-1]))
+        rows = query.all()
+        upcoming = start + timedelta(days=7)
+        covered = {
+            row.employee_id
+            for row in self.db.query(WeeklySchedule).filter(
+                WeeklySchedule.week_start == upcoming,
+                WeeklySchedule.status.in_(("pending", "approved")),
+            )
+        }
+        late_submissions = (
+            self.db.query(WeeklySchedule)
+            .filter(WeeklySchedule.week_start == upcoming, WeeklySchedule.is_late_submission.is_(True), WeeklySchedule.status.in_(("pending", "approved")))
+            .count()
+        )
+        return {
+            "late_arrivals": sum(1 for row in rows if row.check_in_status == "late"),
+            "early_departures": sum(1 for row in rows if row.check_out_status == "early"),
+            "unscheduled_checkins": sum(1 for row in rows if row.unscheduled_day),
+            "late_schedule_submissions": late_submissions,
+            "employees_without_schedule": sum(1 for employee_id in employee_ids if employee_id not in covered),
         }
 
     def teams(self, *, page: int, page_size: int, search: str | None, sort: str, direction: str, date_from, date_to, focus: str | None) -> dict:
@@ -251,7 +288,7 @@ class OversightService:
 
         completed_filters = [Task.status == "completed", *_in_range(Task.completed_at, date_from, date_to)]
         assigned_filters = _in_range(Task.created_at, date_from, date_to)
-        on_time_filters = [_on_time(), *_in_range(Task.completed_at, date_from, date_to)]
+        on_time_filters = [_on_time(self.db.bind.dialect.name if self.db.bind else "sqlite"), *_in_range(Task.completed_at, date_from, date_to)]
         due_filters = [Task.status == "completed", Task.due_date.isnot(None), *_in_range(Task.completed_at, date_from, date_to)]
         open_count = member_task_count(_open())
         overdue_count = member_task_count(_overdue())
@@ -352,7 +389,7 @@ class OversightService:
         rows = query.offset((page - 1) * page_size).limit(page_size).all()
         items = []
         for row in rows:
-            last_values = [value for value in (row.log_activity, row.session_activity) if value]
+            last_values = [as_utc(value) for value in (row.log_activity, row.session_activity) if value]
             last_activity = max(last_values) if last_values else None
             items.append({
                 "id": row.id,
@@ -370,8 +407,8 @@ class OversightService:
                 "reviews_given": int(row.reviews_given or 0),
                 "reviews_due": max(int(row.team_size or 0) - int(row.reviews_covered or 0), 0),
                 "average_rating": round(float(row.average_rating), 2) if row.average_rating is not None else None,
-                "last_activity": last_activity.isoformat() + "Z" if last_activity else None,
-                "inactive": last_activity is None or last_activity < inactive_cutoff,
+                "last_activity": as_utc_iso(last_activity),
+                "inactive": last_activity is None or last_activity < as_utc(inactive_cutoff),
             })
         return {"items": items, "total": total, "page": page, "page_size": page_size, "timezone": "UTC"}
 
@@ -410,7 +447,7 @@ class OversightService:
             "managers": managers,
             "members": members,
             "metrics": metrics,
-            "last_active_at": user.last_active_at.isoformat() + "Z" if user and user.last_active_at else None,
+            "last_active_at": as_utc_iso(user.last_active_at) if user else None,
             "timezone": "UTC",
         }
 
@@ -431,7 +468,7 @@ class OversightService:
         tasks = self.db.query(Task).filter(Task.assigned_employee_id == employee_id).all()
         completed = [task for task in tasks if task.status == "completed"]
         with_due = [task for task in completed if task.due_date and task.completed_at]
-        on_time = [task for task in with_due if task.completed_at.date() <= task.due_date]
+        on_time = [task for task in with_due if to_pkt(task.completed_at).date() <= task.due_date]
         reviewed = {row[0] for row in self.db.query(TaskReview.task_id).join(Task).filter(Task.assigned_employee_id == employee_id).all()}
         ratings = [
             row[0]
@@ -474,14 +511,14 @@ class OversightService:
                 "reviews_received": len(reviewed),
                 "average_rating": round(sum(ratings) / len(ratings), 2) if ratings else None,
                 "documents_uploaded": len(documents),
-                "stuck_tasks": sum(1 for task in tasks if task.status == "blocked" or (task.status not in OPEN_EXCLUDED and task.updated_at and task.updated_at < utcnow() - timedelta(days=self.thresholds["inactive_days"]))),
+                "stuck_tasks": sum(1 for task in tasks if task.status == "blocked" or (task.status not in OPEN_EXCLUDED and task.updated_at and as_utc(task.updated_at) < utcnow() - timedelta(days=self.thresholds["inactive_days"]))),
             },
             "tasks": [
-                {"id": task.id, "title": task.title, "status": task.status, "due_date": task.due_date.isoformat() if task.due_date else None, "completed_at": task.completed_at.isoformat() + "Z" if task.completed_at else None}
+                {"id": task.id, "title": task.title, "status": task.status, "due_date": task.due_date.isoformat() if task.due_date else None, "completed_at": as_utc_iso(task.completed_at)}
                 for task in tasks
             ],
             "documents": [
-                {"id": row.id, "name": row.original_name, "task_id": row.task_id, "task_title": row.title, "created_at": row.created_at.isoformat() + "Z"}
+                {"id": row.id, "name": row.original_name, "task_id": row.task_id, "task_title": row.title, "created_at": as_utc_iso(row.created_at)}
                 for row in documents
             ],
             "reviews": self._reviews_for_employee(employee_id),
@@ -501,11 +538,11 @@ class OversightService:
         evaluations = self.db.query(HREvaluation).filter(HREvaluation.employee_id == employee_id).order_by(HREvaluation.created_at.desc()).all()
         return {
             "tasks": [
-                {"id": review.id, "task_id": task.id, "title": task.title, "status": review.status, "rating": review.rating, "comment": review.comments, "created_at": review.created_at.isoformat() + "Z"}
+                {"id": review.id, "task_id": task.id, "title": task.title, "status": review.status, "rating": review.rating, "comment": review.comments, "created_at": as_utc_iso(review.created_at)}
                 for review, task in task_reviews
             ],
             "performance": [
-                {"id": item.id, "score": item.score, "comment": item.comments, "period_start": item.period_start.isoformat(), "period_end": item.period_end.isoformat(), "created_at": item.created_at.isoformat() + "Z"}
+                {"id": item.id, "score": item.score, "comment": item.comments, "period_start": item.period_start.isoformat(), "period_end": item.period_end.isoformat(), "created_at": as_utc_iso(item.created_at)}
                 for item in evaluations
             ],
         }
@@ -598,7 +635,7 @@ class OversightService:
         bucket_due = func.strftime("%Y-%W", Task.due_date) if dialect != "postgresql" else func.to_char(func.date_trunc("week", Task.due_date), "IYYY-IW")
         created = self.db.query(bucket_created.label("bucket"), func.count(Task.id)).filter(*_in_range(Task.created_at, date_from, date_to))
         completed = self.db.query(bucket_completed.label("bucket"), func.count(Task.id)).filter(Task.status == "completed", *_in_range(Task.completed_at, date_from, date_to))
-        on_time = self.db.query(bucket_completed.label("bucket"), func.count(Task.id)).filter(_on_time(), *_in_range(Task.completed_at, date_from, date_to))
+        on_time = self.db.query(bucket_completed.label("bucket"), func.count(Task.id)).filter(_on_time(dialect), *_in_range(Task.completed_at, date_from, date_to))
         with_due = self.db.query(bucket_completed.label("bucket"), func.count(Task.id)).filter(Task.status == "completed", Task.due_date.isnot(None), *_in_range(Task.completed_at, date_from, date_to))
         overdue = self.db.query(bucket_due.label("bucket"), func.count(Task.id)).filter(_overdue(), *_in_range(Task.due_date, date_from, date_to))
         if visible is not None:
@@ -661,7 +698,7 @@ def _activity_item(row: ActivityLog) -> dict:
         "action_type": row.action_type,
         "sentence": describe(row),
         "historical": bool(meta.get("backfilled")),
-        "created_at": row.created_at.isoformat() + "Z" if row.created_at else None,
+        "created_at": as_utc_iso(row.created_at),
         "actor_id": row.actor_id,
         "actor_name": meta.get("actor_name"),
         "target_employee_id": row.target_employee_id,

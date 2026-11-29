@@ -4,6 +4,7 @@ from sqlalchemy import DateTime, Index, Integer, JSON, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
+from app.core.time import now_utc
 
 
 class ActivityLog(Base):
@@ -23,5 +24,5 @@ class ActivityLog(Base):
     target_employee_id: Mapped[int | None] = mapped_column(Integer, index=True)
     team_lead_id: Mapped[int | None] = mapped_column(Integer, index=True)
     metadata_json: Mapped[dict | None] = mapped_column("metadata", JSON)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, index=True)
     backfill_key: Mapped[str | None] = mapped_column(String(80))

@@ -12,6 +12,7 @@ from app.core.violations import raise_violation
 from app.services.audit import AuditService
 from app.services.exceptions import ExceptionService
 from app.services.settings_service import SettingsService
+from app.core.time import now_utc, to_pkt, today_pkt
 
 
 class ScheduleService:
@@ -22,7 +23,7 @@ class ScheduleService:
         self.audit = AuditService(db)
 
     def next_week_start(self, from_date: date | None = None) -> date:
-        from_date = from_date or date.today()
+        from_date = from_date or today_pkt()
         days_until_monday = (7 - from_date.weekday()) % 7
         if days_until_monday == 0 and from_date.weekday() != 0:
             days_until_monday = 7
@@ -72,7 +73,7 @@ class ScheduleService:
             row.availability = day.get("availability")
             row.notes = day.get("notes")
             row.status = ScheduleStatus.SUBMITTED
-            row.submitted_at = datetime.utcnow()
+            row.submitted_at = now_utc()
             results.append(row)
 
         if user:
@@ -81,7 +82,7 @@ class ScheduleService:
         return results
 
     def lock_expired_schedules(self):
-        now = datetime.utcnow()
+        now = to_pkt(now_utc())
         deadline_day = self.settings.get_int("schedule_deadline_day", 4)
         deadline_hour = self.settings.get_int("schedule_deadline_hour", 17)
         if now.weekday() != deadline_day or now.hour < deadline_hour:
@@ -137,6 +138,6 @@ class ScheduleService:
         request.status = status
         request.admin_response = admin_response
         request.reviewed_by = admin.id
-        request.reviewed_at = datetime.utcnow()
+        request.reviewed_at = now_utc()
         self.audit.log("schedule_change_reviewed", admin, "schedule_change_request", request.id, None, {"status": status})
         return request

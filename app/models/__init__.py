@@ -14,6 +14,7 @@ from app.models.exception_record import ExceptionRecord
 from app.models.hr_evaluation import HREvaluation
 from app.models.lead import Lead
 from app.models.notification import Notification
+from app.models.push_subscription import PushSubscription
 from app.models.performance_score import PerformanceScore
 from app.models.schedule_change_request import ScheduleChangeRequest
 from app.models.sync_run import SyncRun
@@ -27,6 +28,7 @@ from app.models.task_time_log import TaskTimeLog
 from app.models.time_session import TimeSession
 from app.models.user import User
 from app.models.work_schedule import WorkSchedule
+from app.models.weekly_schedule import Holiday, WeeklySchedule, WeeklyScheduleDay
 
 __all__ = [
     "Activity",
@@ -46,6 +48,7 @@ __all__ = [
     "HREvaluation",
     "Lead",
     "Notification",
+    "PushSubscription",
     "PerformanceScore",
     "ScheduleChangeRequest",
     "SyncRun",
@@ -60,4 +63,7 @@ __all__ = [
     "TimeSession",
     "User",
     "WorkSchedule",
+    "WeeklySchedule",
+    "WeeklyScheduleDay",
+    "Holiday",
 ]

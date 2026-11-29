@@ -33,6 +33,7 @@ from app.services.metrics import MetricsService
 from app.services.performance import PerformanceService
 from app.services.settings_service import DEFAULT_SETTINGS, SettingsService
 from app.services.tasks import TaskService
+from app.core.time import today_pkt
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
@@ -404,7 +405,7 @@ def calculate_performance(
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
 ):
-    end = period_end or date.today()
+    end = period_end or today_pkt()
     start = period_start or (end - timedelta(days=7))
     score = PerformanceService(db).calculate_score(employee_id, start, end)
     db.commit()

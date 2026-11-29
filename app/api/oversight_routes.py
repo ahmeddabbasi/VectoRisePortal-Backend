@@ -7,6 +7,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user
+from app.core.time import as_utc_iso
 from app.database import SessionLocal, get_db
 from app.models.user import User
 from app.services.oversight import OversightService, _activity_item
@@ -140,11 +141,11 @@ def team_reviews(employee_id: int, user: User = Depends(get_current_user), db: S
         )
     return {
         "tasks": [
-            {"id": review.id, "task_id": task.id, "title": task.title, "status": review.status, "rating": review.rating, "comment": review.comments, "created_at": review.created_at.isoformat() + "Z"}
+            {"id": review.id, "task_id": task.id, "title": task.title, "status": review.status, "rating": review.rating, "comment": review.comments, "created_at": as_utc_iso(review.created_at)}
             for review, task in task_rows
         ],
         "performance": [
-            {"id": item.id, "employee_id": item.employee_id, "score": item.score, "comment": item.comments, "period_end": item.period_end.isoformat(), "created_at": item.created_at.isoformat() + "Z"}
+            {"id": item.id, "employee_id": item.employee_id, "score": item.score, "comment": item.comments, "period_end": item.period_end.isoformat(), "created_at": as_utc_iso(item.created_at)}
             for item in evaluations
         ],
     }

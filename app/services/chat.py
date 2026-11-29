@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.models.chat import ChatConversation, ChatMessage, ChatParticipant
 from app.models.employee import Employee
 from app.models.user import User
+from app.core.time import now_utc
 
 
 class ChatService:
@@ -179,7 +180,7 @@ class ChatService:
         self.db.add(msg)
         conv = self.db.get(ChatConversation, conversation_id)
         if conv:
-            conv.updated_at = datetime.utcnow()
+            conv.updated_at = now_utc()
         return msg
 
     def mark_read(self, conversation_id: int, user_id: int):
@@ -191,7 +192,7 @@ class ChatService:
                 ChatMessage.sender_id != user_id,
                 ChatMessage.read_at.is_(None),
             )
-            .update({ChatMessage.read_at: datetime.utcnow()}, synchronize_session=False)
+            .update({ChatMessage.read_at: now_utc()}, synchronize_session=False)
         )
 
     def mark_all_read(self, user_id: int) -> int:
@@ -208,7 +209,7 @@ class ChatService:
                 ChatMessage.sender_id != user_id,
                 ChatMessage.read_at.is_(None),
             )
-            .update({ChatMessage.read_at: datetime.utcnow()}, synchronize_session=False)
+            .update({ChatMessage.read_at: now_utc()}, synchronize_session=False)
         )
 
     def resolve_user_id_for_employee(self, employee_id: int) -> int | None:

@@ -74,6 +74,8 @@ class ExceptionType(str, Enum):
     OVERDUE_TASK = "overdue_task"
     EXCESSIVE_HOURS = "excessive_hours"
     ATTENDANCE_DISCREPANCY = "attendance_discrepancy"
+    UNSCHEDULED_CHECK_IN = "unscheduled_check_in"
+    SCHEDULE_NOT_APPROVED = "schedule_not_approved"
 
 
 class NotificationType(str, Enum):

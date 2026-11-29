@@ -4,6 +4,7 @@ from sqlalchemy import Date, DateTime, Float, ForeignKey, Integer, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
+from app.core.time import now_utc
 
 
 class HREvaluation(Base):
@@ -17,6 +18,6 @@ class HREvaluation(Base):
     score: Mapped[float] = mapped_column(Float, default=0.0)
     comments: Mapped[str | None] = mapped_column(Text)
     evidence: Mapped[str | None] = mapped_column(Text)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
     employee: Mapped["Employee"] = relationship(back_populates="hr_evaluations")

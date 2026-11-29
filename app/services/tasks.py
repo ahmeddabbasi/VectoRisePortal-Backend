@@ -15,6 +15,7 @@ from app.core.violations import raise_violation
 from app.services.audit import AuditService
 from app.services.exceptions import ExceptionService
 from app.services.notifications import NotificationService
+from app.core.time import now_utc, today_pkt
 
 CHECKLIST_TEMPLATES: dict[str, list[str]] = {
     "outreach": [
@@ -82,10 +83,14 @@ class TaskService:
             from app.services.activity_log import ActivityLogService
 
             ActivityLogService(self.db).task_created(assigned_by, task)
+            count = int(data.get("attachment_count") or 0)
+            detail = f"You have been assigned: {task.title}"
+            if count:
+                detail += f" with {count} instruction file{'s' if count != 1 else ''}."
             NotificationService(self.db).notify_employee(
                 task.assigned_employee_id,
                 "New task assigned",
-                f"You have been assigned: {task.title}",
+                detail,
                 "task",
                 "/employee/tasks",
             )
@@ -101,7 +106,7 @@ class TaskService:
             priority=data.get("priority", "medium"),
             assigned_employee_id=employee_id,
             assigned_by_id=None,
-            due_date=data.get("due_date") or date.today(),
+            due_date=data.get("due_date") or today_pkt(),
             task_type=data.get("task_type", "general"),
             notes=data.get("notes"),
             status=TaskStatus.PENDING_APPROVAL,
@@ -177,11 +182,11 @@ class TaskService:
             if field in data and data[field] is not None:
                 setattr(task, field, data[field])
         if data.get("status") == TaskStatus.IN_PROGRESS and not task.started_at:
-            task.started_at = datetime.utcnow()
+            task.started_at = now_utc()
         if data.get("status") == TaskStatus.COMPLETED:
-            task.completed_at = datetime.utcnow()
+            task.completed_at = now_utc()
             task.progress = 100
-        if task.due_date and task.due_date < date.today() and task.status not in {TaskStatus.COMPLETED, TaskStatus.CANCELLED}:
+        if task.due_date and task.due_date < today_pkt() and task.status not in {TaskStatus.COMPLETED, TaskStatus.CANCELLED}:
             task.status = TaskStatus.OVERDUE
             self.exceptions.create(
                 task.assigned_employee_id,
@@ -206,7 +211,7 @@ class TaskService:
         if task:
             self._ensure_task_actionable(task)
         item.is_completed = completed
-        item.completed_at = datetime.utcnow() if completed else None
+        item.completed_at = now_utc() if completed else None
         task = self.db.get(Task, item.task_id)
         if task:
             items = self.db.query(TaskChecklistItem).filter(TaskChecklistItem.task_id == task.id).all()
@@ -219,11 +224,11 @@ class TaskService:
         if not task or task.assigned_employee_id != employee_id:
             raise HTTPException(status_code=404, detail="Task not found")
         self._ensure_task_actionable(task)
-        log = TaskTimeLog(task_id=task_id, employee_id=employee_id, started_at=datetime.utcnow())
+        log = TaskTimeLog(task_id=task_id, employee_id=employee_id, started_at=now_utc())
         self.db.add(log)
         if task.status == TaskStatus.NOT_STARTED:
             task.status = TaskStatus.IN_PROGRESS
-            task.started_at = datetime.utcnow()
+            task.started_at = now_utc()
         return log
 
     def stop_timer(self, log_id: int, employee_id: int | None = None) -> TaskTimeLog:
@@ -232,7 +237,7 @@ class TaskService:
             raise_violation(None, "invalid_time_log", status_code=400)
         if employee_id is not None and log.employee_id != employee_id:
             raise_violation(None, "not_your_time_log", status_code=403)
-        now = datetime.utcnow()
+        now = now_utc()
         log.ended_at = now
         log.duration_minutes = int((now - log.started_at).total_seconds() // 60)
         task = self.db.get(Task, log.task_id)
@@ -258,7 +263,7 @@ class TaskService:
         return q.all()
 
     def list_tasks_due_today(self, employee_id: int, limit: int = 10) -> list[Task]:
-        today = date.today()
+        today = today_pkt()
         active_statuses = [
             TaskStatus.NOT_STARTED,
             TaskStatus.IN_PROGRESS,
@@ -284,7 +289,7 @@ class TaskService:
         )
 
     def dashboard_stats(self, employee_id: int | None = None) -> dict:
-        today = date.today()
+        today = today_pkt()
         q = self.db.query(
             func.count(Task.id),
             func.sum(case((Task.status == TaskStatus.OVERDUE, 1), else_=0)),
@@ -306,7 +311,7 @@ class TaskService:
         }
 
     def task_summary(self, employee_id: int) -> dict:
-        today = date.today()
+        today = today_pkt()
         row = (
             self.db.query(
                 func.count(Task.id),

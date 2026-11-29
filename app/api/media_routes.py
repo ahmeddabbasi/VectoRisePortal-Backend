@@ -76,13 +76,15 @@ def task_document(filename: str, user: User = Depends(get_current_user), db: Ses
 
     if not task:
         raise HTTPException(status_code=404, detail="Not found")
-    if not HierarchyService(db).can_view_task(user, task):
+    hierarchy = HierarchyService(db)
+    allowed = hierarchy.can_download_instruction(user, task) if getattr(doc, "kind", "submission") == "instruction" else hierarchy.can_view_task(user, task)
+    if not allowed:
         raise HTTPException(status_code=403, detail="You cannot view that document")
 
     download_name = _SAFE_NAME.sub("", doc.original_name).strip() or filename
     return Response(
         content=bytes(doc.content),
-        media_type=doc.content_type or _TASK_TYPES.get(Path(filename).suffix.lower(), "application/octet-stream"),
+        media_type=_TASK_TYPES.get(Path(filename).suffix.lower(), "application/octet-stream"),
         headers={
             "Content-Disposition": f'attachment; filename="{download_name}"',
             "Cache-Control": "private, no-store",

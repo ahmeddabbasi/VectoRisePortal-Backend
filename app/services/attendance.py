@@ -14,6 +14,7 @@ from app.services.audit import AuditService
 from app.services.exceptions import ExceptionService
 from app.services.notifications import NotificationService
 from app.services.settings_service import SettingsService
+from app.core.time import as_utc, as_utc_iso, format_clock, format_duration, now_utc, pkt_wall, schedule_wall, today_pkt
 
 
 class AttendanceService:
@@ -40,6 +41,119 @@ class AttendanceService:
             .first()
         )
 
+    def _expectation(self, employee_id: int, work_date: date) -> dict:
+        from app.services.weekly_schedule import WeeklyScheduleService
+
+        weekly = WeeklyScheduleService(self.db)
+        day = weekly.approved_day(employee_id, work_date)
+        gate = self.settings.get_bool("schedule_gate_enabled")
+        carried = False
+        if day is None and gate and self.settings.get_bool("schedule_carry_over"):
+            day = weekly.carried_day(employee_id, work_date)
+            carried = day is not None
+        if day is not None and not day.is_working_day:
+            if self.settings.get("off_day_check_in", "allow_and_flag") == "block":
+                return {"block": "DAY_NOT_SCHEDULED"}
+            start = day.start_time or self._parse_time(self.settings.get("default_start_time", "09:00"))
+            end = day.end_time or self._parse_time(self.settings.get("default_end_time", "17:00"))
+            return {
+                "block": None,
+                "unscheduled": True,
+                "pre_schedule": False,
+                "schedule_id": day.schedule_id,
+                "start": start,
+                "end": end,
+                "early_window": True,
+                "carried": carried,
+            }
+        if day is not None and day.start_time and day.end_time:
+            return {
+                "block": None,
+                "unscheduled": False,
+                "pre_schedule": False,
+                "schedule_id": day.schedule_id,
+                "start": day.start_time,
+                "end": day.end_time,
+                "early_window": True,
+                "carried": carried,
+            }
+        if gate:
+            return {"block": "SCHEDULE_NOT_APPROVED"}
+        return {
+            "block": None,
+            "unscheduled": False,
+            "pre_schedule": True,
+            "schedule_id": None,
+            "start": self._parse_time(self.settings.get("default_start_time", "09:00")),
+            "end": self._parse_time(self.settings.get("default_end_time", "17:00")),
+            "early_window": False,
+            "carried": False,
+        }
+
+    def describe(self, record: AttendanceRecord | None, expectation: dict | None = None) -> dict:
+        start = record.scheduled_start_time if record and record.scheduled_start_time else None
+        end = record.scheduled_end_time if record and record.scheduled_end_time else None
+        if not start and expectation and expectation.get("start"):
+            start = expectation["start"].strftime("%H:%M")
+            end = expectation["end"].strftime("%H:%M")
+        scheduled = None
+        if start and end:
+            scheduled = f"Scheduled {format_clock(self._parse_time(start))} to {format_clock(self._parse_time(end))}"
+        if not record or not record.check_in_at:
+            return {"headline": "Not checked in", "detail": None, "scheduled": scheduled, "hours_label": None}
+        headline = f"Checked in at {format_clock(pkt_wall(record.check_in_at).time())}"
+        detail = None
+        if record.unscheduled_day:
+            detail = "Unscheduled day"
+        elif record.minutes_late:
+            detail = f"Late by {record.minutes_late} minute" if record.minutes_late == 1 else f"Late by {record.minutes_late} minutes"
+        elif record.minutes_short:
+            detail = f"Left {record.minutes_short} minutes early"
+        elif record.overtime_minutes:
+            detail = f"Overtime {format_duration(record.overtime_minutes)}"
+        if record.check_out_at:
+            headline = f"Checked out at {format_clock(pkt_wall(record.check_out_at).time())}"
+        return {
+            "headline": headline,
+            "detail": detail,
+            "scheduled": scheduled,
+            "hours_label": format_duration(record.total_minutes),
+        }
+
+    def gate_view(self, employee_id: int) -> dict:
+        from app.services.weekly_schedule import WeeklyScheduleService
+
+        today = today_pkt()
+        decision = self._expectation(employee_id, today)
+        week = WeeklyScheduleService(self.db)._latest(employee_id, today - timedelta(days=today.weekday()), ("pending", "approved", "rejected"))
+        state = "open"
+        message = "Not checked in"
+        if decision.get("block") == "SCHEDULE_NOT_APPROVED":
+            state = week.status if week else "not_submitted"
+            if state == "pending":
+                message = "Your schedule is waiting for approval."
+            elif state == "rejected":
+                message = week.review_note or "Your schedule was rejected."
+            else:
+                state = "not_submitted"
+                message = "Set an approved schedule before checking in."
+        elif decision.get("block") == "DAY_NOT_SCHEDULED":
+            state = "off"
+            message = "Today is not a scheduled working day."
+        elif decision.get("unscheduled"):
+            state = "off"
+            message = "Today is an off day. A check-in is sent to an admin for review."
+        elif decision.get("start"):
+            message = f"Scheduled {format_clock(decision['start'])} to {format_clock(decision['end'])}"
+        return {
+            "gate_enabled": self.settings.get_bool("schedule_gate_enabled"),
+            "can_check_in": decision.get("block") is None,
+            "state": state,
+            "message": message,
+            "review_note": week.review_note if week else None,
+            "scheduled_label": f"{format_clock(decision['start'])} to {format_clock(decision['end'])}" if decision.get("start") else None,
+        }
+
     def _scheduled_times(self, employee_id: int, work_date: date) -> tuple[datetime | None, datetime | None]:
         schedule = self._get_schedule_for_date(employee_id, work_date)
         if schedule and schedule.is_working_day and schedule.start_time and schedule.end_time:
@@ -61,7 +175,7 @@ class AttendanceService:
         return q.first()
 
     def get_or_create_record(self, employee_id: int, work_date: date | None = None) -> AttendanceRecord:
-        work_date = work_date or date.today()
+        work_date = work_date or today_pkt()
         record = self._get_record(employee_id, work_date)
         if record:
             return record
@@ -78,55 +192,87 @@ class AttendanceService:
         return record
 
     def check_in(self, employee: Employee, user: User | None = None) -> dict:
-        now = datetime.utcnow()
-        work_date = now.date()
+        now = now_utc()
+        work_date = today_pkt()
         record = self._get_record(employee.id, work_date, for_update=True)
+        if record and record.check_in_at:
+            raise_violation(self.db, "already_checked_in", status_code=400)
+        decision = self._expectation(employee.id, work_date)
+        if decision.get("block") == "SCHEDULE_NOT_APPROVED":
+            self.exceptions.create(
+                employee.id,
+                ExceptionType.SCHEDULE_NOT_APPROVED,
+                "No approved schedule",
+                f"Check-in on {work_date.isoformat()} has no approved schedule.",
+                "schedule_day",
+                int(work_date.strftime("%Y%m%d")),
+            )
+            raise_violation(self.db, "SCHEDULE_NOT_APPROVED", status_code=403, commit=True)
+        if decision.get("block") == "DAY_NOT_SCHEDULED":
+            raise_violation(self.db, "DAY_NOT_SCHEDULED", status_code=403)
         if not record:
             record = self.get_or_create_record(employee.id, work_date)
             record = self._get_record(employee.id, work_date, for_update=True) or record
-        if record.check_in_at:
-            raise_violation(self.db, "already_checked_in", status_code=400)
 
         grace = self.settings.get_int("check_in_grace_minutes", 15)
-        scheduled_start = record.scheduled_start
-        if not scheduled_start:
-            scheduled_start, _ = self._scheduled_times(employee.id, work_date)
-            record.scheduled_start = scheduled_start
+        start = datetime.combine(work_date, decision["start"])
+        end = datetime.combine(work_date, decision["end"])
+        arrived = pkt_wall(now)
+        opens = start - timedelta(minutes=self.settings.get_int("early_check_in_minutes", 60))
+        if decision.get("early_window") and arrived < opens:
+            raise_violation(
+                self.db,
+                "CHECK_IN_TOO_EARLY",
+                status_code=403,
+                message=f"Check-in opens at {format_clock(opens.time())}.",
+            )
 
-        grace_end = scheduled_start + timedelta(minutes=grace)
-        check_in_status = AttendanceStatus.ON_TIME
-        locked = False
-
-        if now < scheduled_start:
+        minutes_late = 0
+        if decision.get("unscheduled"):
+            check_in_status = "unscheduled"
+        elif arrived <= start + timedelta(minutes=grace):
             check_in_status = AttendanceStatus.ON_TIME
-        elif now <= grace_end:
-            check_in_status = AttendanceStatus.LATE
         else:
             check_in_status = AttendanceStatus.LATE
-            locked = True
-            exc_result = self.exceptions.create(
+            minutes_late = int((arrived - start).total_seconds() // 60)
+            self.exceptions.create(
                 employee.id,
                 ExceptionType.LATE_CHECK_IN,
                 "Late check-in",
-                f"Check-in attempted at {now.isoformat()} after grace period.",
+                f"Checked in at {format_clock(arrived.time())} PKT, {minutes_late} minutes after the scheduled start.",
                 "attendance_record",
                 record.id,
             )
-            if user and exc_result.created:
+            if user:
                 self.notifications.create(
                     user.id,
                     "Late check-in recorded",
-                    "Your check-in was after the grace period. An exception has been created for admin review.",
+                    f"You checked in {minutes_late} minutes after the scheduled start.",
                     "attendance",
-                    "/employee/exceptions",
+                    "/employee/attendance",
                 )
 
-        if locked:
-            raise_violation(self.db, "check_in_window_closed", status_code=403, commit=True)
-
+        record.scheduled_start = start
+        record.scheduled_end = end
+        record.scheduled_start_time = decision["start"].strftime("%H:%M")
+        record.scheduled_end_time = decision["end"].strftime("%H:%M")
+        record.weekly_schedule_id = decision.get("schedule_id")
+        record.grace_minutes = grace
+        record.pre_schedule = decision.get("pre_schedule")
+        record.unscheduled_day = bool(decision.get("unscheduled"))
+        record.minutes_late = minutes_late or None
         record.check_in_at = now
         record.check_in_status = check_in_status
-        record.status = AttendanceStatus.ON_TIME if check_in_status == AttendanceStatus.ON_TIME else AttendanceStatus.LATE
+        record.status = check_in_status if check_in_status != AttendanceStatus.ON_TIME else AttendanceStatus.ON_TIME
+        if decision.get("unscheduled"):
+            self.exceptions.create(
+                employee.id,
+                ExceptionType.UNSCHEDULED_CHECK_IN,
+                "Unscheduled day",
+                f"Check-in on an off day, {work_date.isoformat()}.",
+                "attendance_record",
+                record.id,
+            )
 
         session = TimeSession(
             employee_id=employee.id,
@@ -138,52 +284,46 @@ class AttendanceService:
         if user:
             self.audit.log("check_in", user, "attendance_record", record.id, None, {"check_in_at": now.isoformat()})
         self.db.flush()
-        result = {"record": record, "status": check_in_status, "session": session}
+        copy = self.describe(record)
+        result = {"record": record, "status": check_in_status, "session": session, **copy}
         if check_in_status == AttendanceStatus.LATE:
             result["notice"] = violation("late_check_in")
         return result
 
     def check_out(self, employee: Employee, user: User | None = None) -> dict:
-        now = datetime.utcnow()
-        work_date = now.date()
+        now = now_utc()
+        work_date = today_pkt()
         record = self._get_record(employee.id, work_date, for_update=True)
-        if not record:
-            record = self.get_or_create_record(employee.id, work_date)
-            record = self._get_record(employee.id, work_date, for_update=True) or record
-        if not record.check_in_at:
+        if not record or not record.check_in_at:
+            decision = self._expectation(employee.id, work_date)
+            if decision.get("block"):
+                raise_violation(self.db, decision["block"], status_code=403)
             raise_violation(self.db, "must_check_in_first", status_code=400)
         if record.check_out_at:
             raise_violation(self.db, "already_checked_out", status_code=400)
 
-        grace = self.settings.get_int("check_out_grace_minutes", 15)
-        scheduled_end = record.scheduled_end
-        if not scheduled_end:
-            _, scheduled_end = self._scheduled_times(employee.id, work_date)
-            record.scheduled_end = scheduled_end
-
-        grace_end = scheduled_end + timedelta(minutes=grace)
-        notice = None
-        if now < scheduled_end - timedelta(minutes=grace):
-            checkout_status = AttendanceStatus.EARLY
-            notice = violation("early_check_out")
-        elif now <= grace_end:
-            checkout_status = AttendanceStatus.ON_TIME
+        grace = record.grace_minutes if record.grace_minutes is not None else self.settings.get_int("check_out_grace_minutes", 15)
+        if record.scheduled_end_time:
+            end = datetime.combine(work_date, self._parse_time(record.scheduled_end_time))
         else:
-            checkout_status = AttendanceStatus.LATE
-            self.exceptions.create(
-                employee.id,
-                ExceptionType.LATE_CHECK_OUT,
-                "Late checkout",
-                f"Checkout at {now.isoformat()} after grace period.",
-                "attendance_record",
-                record.id,
-            )
-            notice = violation("late_check_out")
+            end = schedule_wall(record.scheduled_end) if record.scheduled_end else datetime.combine(work_date, self._parse_time(self.settings.get("default_end_time", "17:00")))
+        left = pkt_wall(now)
+        notice = None
+        record.minutes_short = None
+        record.overtime_minutes = None
+        if left < end - timedelta(minutes=grace):
+            checkout_status = AttendanceStatus.EARLY
+            record.minutes_short = int((end - left).total_seconds() // 60)
+            notice = violation("early_check_out")
+        else:
+            checkout_status = AttendanceStatus.ON_TIME
+            if left > end:
+                record.overtime_minutes = int((left - end).total_seconds() // 60)
 
         record.check_out_at = now
         record.check_out_status = checkout_status
         if record.check_in_at:
-            record.total_minutes = int((now - record.check_in_at).total_seconds() // 60)
+            record.total_minutes = int((as_utc(now) - as_utc(record.check_in_at)).total_seconds() // 60)
 
         open_session = (
             self.db.query(TimeSession)
@@ -196,12 +336,12 @@ class AttendanceService:
         )
         if open_session:
             open_session.ended_at = now
-            open_session.duration_minutes = int((now - open_session.started_at).total_seconds() // 60)
+            open_session.duration_minutes = int((as_utc(now) - as_utc(open_session.started_at)).total_seconds() // 60)
 
         if user:
             self.audit.log("check_out", user, "attendance_record", record.id, None, {"check_out_at": now.isoformat()})
         self.db.flush()
-        result = {"record": record, "status": checkout_status}
+        result = {"record": record, "status": checkout_status, **self.describe(record)}
         if notice:
             result["notice"] = notice
         return result
@@ -233,7 +373,7 @@ class AttendanceService:
         record.corrected_by = admin.id
         record.correction_reason = reason
         if record.check_in_at and record.check_out_at:
-            record.total_minutes = int((record.check_out_at - record.check_in_at).total_seconds() // 60)
+            record.total_minutes = int((as_utc(record.check_out_at) - as_utc(record.check_in_at)).total_seconds() // 60)
         self.audit.log("attendance_corrected", admin, "attendance_record", record.id, previous, {
             "check_in_at": record.check_in_at.isoformat() if record.check_in_at else None,
             "check_out_at": record.check_out_at.isoformat() if record.check_out_at else None,
@@ -252,13 +392,13 @@ class AttendanceService:
         return q.order_by(AttendanceRecord.work_date.desc()).all()
 
     def today_summary(self) -> dict:
-        today = date.today()
+        today = today_pkt()
         records = self.db.query(AttendanceRecord).filter(AttendanceRecord.work_date == today).all()
         total_employees = self.db.query(Employee).filter(Employee.status == "active").count()
         present = sum(1 for r in records if r.check_in_at)
         late = sum(1 for r in records if r.check_in_status == AttendanceStatus.LATE)
         missing_checkout = sum(1 for r in records if r.check_in_at and not r.check_out_at)
-        absent = max(total_employees - present, 0)
+        absent = sum(1 for r in records if r.status == AttendanceStatus.ABSENT)
         working = sum(1 for r in records if r.check_in_at and not r.check_out_at)
         return {
             "date": today.isoformat(),
@@ -269,3 +409,44 @@ class AttendanceService:
             "currently_working": working,
             "missing_checkout": missing_checkout,
         }
+
+    def mark_on_leave(self, employee_id: int, work_date: date, admin: User, reason: str) -> AttendanceRecord:
+        record = self.get_or_create_record(employee_id, work_date)
+        if record.check_in_at:
+            raise HTTPException(status_code=400, detail="This day already has a check-in")
+        record.status = AttendanceStatus.ON_LEAVE
+        record.notes = reason
+        record.is_corrected = True
+        record.corrected_by = admin.id
+        record.correction_reason = reason
+        self.audit.log("attendance_on_leave", admin, "attendance_record", record.id, None, {"work_date": work_date.isoformat()}, reason)
+        return record
+
+    def preview_work_date_backfill(self) -> dict:
+        rows = self.db.query(AttendanceRecord).filter(AttendanceRecord.check_in_at.isnot(None)).all()
+        grouped: dict[tuple[int, date], list[int]] = {}
+        samples = []
+        changes = 0
+        for row in rows:
+            pkt_date = pkt_wall(row.check_in_at).date()
+            grouped.setdefault((row.employee_id, pkt_date), []).append(row.id)
+            changed = row.work_date != pkt_date
+            if changed:
+                changes += 1
+            if len(samples) < 8:
+                samples.append(
+                    {
+                        "id": row.id,
+                        "employee_id": row.employee_id,
+                        "before": row.work_date.isoformat(),
+                        "after": pkt_date.isoformat(),
+                        "check_in_at": as_utc_iso(row.check_in_at),
+                        "changes": changed,
+                    }
+                )
+        collisions = [
+            {"employee_id": employee_id, "work_date": day.isoformat(), "ids": ids}
+            for (employee_id, day), ids in grouped.items()
+            if len(ids) > 1
+        ]
+        return {"samples": samples, "would_change": changes, "collisions": collisions, "applied": False}

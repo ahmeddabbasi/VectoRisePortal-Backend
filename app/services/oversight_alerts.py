@@ -12,6 +12,7 @@ from app.models.task import Task
 from app.models.task_review import TaskReview
 from app.models.team_lead import TeamLeadAssignment
 from app.models.user import User
+from app.core.time import as_utc
 from app.services.activity_log import CLOSED_STATUSES, utc_today, utcnow
 from app.services.notifications import NotificationService
 from app.services.oversight import _overdue, _settings
@@ -69,8 +70,9 @@ def run_oversight_alerts(db: Session) -> int:
         log_at = db.query(func.max(ActivityLog.created_at)).filter(
             or_(ActivityLog.team_lead_id == lead_id, ActivityLog.actor_id == (user.id if user else -1))
         ).scalar()
-        latest = max((value for value in (last_active, log_at) if value), default=None)
-        if latest and latest >= inactive_before:
+        latest_values = [as_utc(value) for value in (last_active, log_at) if value]
+        latest = max(latest_values) if latest_values else None
+        if latest and latest >= as_utc(inactive_before):
             continue
         inactive_ids.add(lead_id)
         if _open_alert(db, "lead_inactive", "employee", lead_id):

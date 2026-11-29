@@ -46,6 +46,20 @@ class HierarchyService:
             return True
         return self.leads(user.employee_id, task.assigned_employee_id)
 
+    def can_download_instruction(self, user: User, task) -> bool:
+        if user.role == "admin":
+            return True
+        if not user.employee_id or task is None:
+            return False
+        if task.assigned_employee_id == user.employee_id or task.assigned_by_id == user.id:
+            return True
+        if self.leads(user.employee_id, task.assigned_employee_id):
+            return True
+        return any(self.leads(lead_id, task.assigned_employee_id) for lead_id in self.report_ids(user.employee_id))
+
+    def can_change_instruction(self, user: User, task) -> bool:
+        return user.role == "admin" or (task is not None and task.assigned_by_id == user.id)
+
     def require_leads(self, user: User, employee_id: int) -> None:
         if user.role == "admin":
             return

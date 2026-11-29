@@ -21,6 +21,7 @@ from app.services.column_map import apply_column_map
 from app.services.normalize import row_to_lead_record
 from app.services.settings_service import SettingsService
 from app.services.sheets_client import GoogleSheetsClient, _resolve_credentials_path
+from app.core.time import now_utc, today_pkt
 
 
 def cleanup_stale_sync_runs(db: Session):
@@ -28,7 +29,7 @@ def cleanup_stale_sync_runs(db: Session):
     for run in stale:
         run.status = "failed"
         run.message = "Sync interrupted — marked failed so a new sync can run"
-        run.finished_at = datetime.utcnow()
+        run.finished_at = now_utc()
     if stale:
         db.commit()
 
@@ -55,7 +56,7 @@ def seed_database(db: Session):
                 department_id=sales_dept.id if sales_dept else None,
                 role="employee",
                 employee_code=f"EMP{idx:04d}",
-                joining_date=date.today(),
+                joining_date=today_pkt(),
             )
             db.add(employee)
             db.flush()
@@ -149,7 +150,7 @@ class SyncService:
             raise RuntimeError("Sync run record missing")
         run.status = status
         run.message = message
-        run.finished_at = datetime.utcnow()
+        run.finished_at = now_utc()
         for key, value in fields.items():
             setattr(run, key, value)
         self.db.commit()
@@ -193,7 +194,7 @@ class SyncService:
                     leads_upserted += source_leads
                     rows_processed += source_rows
                     activities_upserted += source_activities
-                    source.last_sync_at = datetime.utcnow()
+                    source.last_sync_at = now_utc()
                     source.last_sync_status = "success"
                     self.db.commit()
                 except Exception as exc:
@@ -313,8 +314,8 @@ class SyncService:
                 "next_follow_up_date",
             ]:
                 setattr(lead, field, record[field])
-            lead.synced_at = datetime.utcnow()
-            lead.updated_at = datetime.utcnow()
+            lead.synced_at = now_utc()
+            lead.updated_at = now_utc()
             self.db.flush()
             leads_upserted += 1
 

@@ -4,6 +4,7 @@ from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer, UniqueCon
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
+from app.core.time import now_utc
 
 
 class TeamLeadAssignment(Base):
@@ -16,5 +17,5 @@ class TeamLeadAssignment(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     team_lead_id: Mapped[int] = mapped_column(ForeignKey("employees.id"), nullable=False, index=True)
     employee_id: Mapped[int] = mapped_column(ForeignKey("employees.id"), nullable=False, index=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))

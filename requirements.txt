@@ -14,3 +14,4 @@ httpx>=0.28.0
 python-dateutil>=2.9.0,<3
 apscheduler>=3.10.4
 psycopg2-binary>=2.9.9
+pywebpush>=2.0.0

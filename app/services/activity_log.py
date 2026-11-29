@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.models.activity_log import ActivityLog
 from app.models.employee import Employee
 from app.models.user import User
+from app.core.time import as_utc, as_utc_iso, now_utc, today_pkt
 
 ACTIVE_WINDOW = timedelta(minutes=15)
 
@@ -16,11 +17,11 @@ TERMINAL_STATUSES = ("completed", "cancelled", "rejected")
 
 
 def utcnow() -> datetime:
-    return datetime.utcnow()
+    return now_utc()
 
 
 def utc_today():
-    return utcnow().date()
+    return today_pkt()
 
 
 class ActivityLogService:
@@ -68,8 +69,9 @@ class ActivityLogService:
         return row
 
     def touch_last_active(self, user: User, now: datetime | None = None) -> bool:
-        now = now or utcnow()
-        if user.last_active_at and now - user.last_active_at < ACTIVE_WINDOW:
+        now = as_utc(now or utcnow())
+        previous = as_utc(user.last_active_at)
+        if previous and now - previous < ACTIVE_WINDOW:
             return False
         user.last_active_at = now
         self.db.commit()
@@ -177,6 +179,8 @@ class ActivityLogService:
     def document_uploaded(self, actor: User, task, document) -> None:
         meta = _task_meta(self.db, actor, task)
         meta["file_name"] = document.original_name
+        meta["size_bytes"] = document.size_bytes
+        meta["kind"] = getattr(document, "kind", "submission")
         self.record(
             action_type="document_uploaded",
             entity_type="task_document",
@@ -187,16 +191,16 @@ class ActivityLogService:
             metadata=meta,
         )
 
-    def document_removed(self, task, document_id: int, file_name: str, reason: str) -> None:
+    def document_removed(self, task, document_id: int, file_name: str, reason: str, actor: User | None = None) -> None:
         target = task.assigned_employee_id if task else None
         self.record(
             action_type="document_removed",
             entity_type="task_document",
             entity_id=document_id,
-            actor_id=None,
+            actor_id=actor.id if actor else None,
             target_employee_id=target,
             metadata={
-                "actor_name": "System",
+                "actor_name": actor.email if actor else "System",
                 "title": task.title if task else "Task",
                 "target_name": _employee_name(self.db, target),
                 "file_name": file_name,
@@ -335,7 +339,7 @@ def run_backfill(db: Session) -> int:
         db.add(
             SystemSetting(
                 key="oversight_launch_at",
-                value=utcnow().replace(microsecond=0).isoformat() + "Z",
+                value=as_utc_iso(utcnow()),
                 description="When team oversight started recording live history",
             )
         )

@@ -29,6 +29,7 @@ from app.services.attendance import AttendanceService
 from app.services.exceptions import ExceptionService
 from app.services.schedule import ScheduleService
 from app.services.tasks import TaskService
+from app.core.time import today_pkt
 
 router = APIRouter(prefix="/api/hrm", tags=["hrm"])
 
@@ -50,13 +51,19 @@ def list_attendance(
 
     names = _employee_map(db)
     if not start and not end:
-        end = date.today()
+        end = today_pkt()
         start = end - timedelta(days=90)
-    records = AttendanceService(db).list_records(employee_id, start, end)[:limit]
+    service = AttendanceService(db)
+    records = service.list_records(employee_id, start, end)[:limit]
     result = []
     for record in records:
         out = AttendanceRecordEnriched.model_validate(record)
+        copy = service.describe(record)
         out.employee_name = names.get(record.employee_id)
+        out.hours_label = copy["hours_label"]
+        out.attendance_text = copy["headline"]
+        out.attendance_detail = copy["detail"]
+        out.scheduled_label = copy["scheduled"]
         result.append(out)
     return result
 
@@ -219,7 +226,16 @@ def review_schedule_change(
 @router.post("/jobs/daily")
 def run_daily_jobs(db: Session = Depends(get_db), admin: User = Depends(require_admin)):
     from app.services.attendance_jobs import AttendanceJobService
+    from app.models.system_setting import SystemSetting
+
     result = AttendanceJobService(db).run_daily_jobs()
+    last = result.get("last_pkt_date")
+    if last:
+        row = db.query(SystemSetting).filter(SystemSetting.key == "daily_jobs_last_pkt_date").one_or_none()
+        if row is None:
+            db.add(SystemSetting(key="daily_jobs_last_pkt_date", value=last, description="Last Pakistan date the daily jobs completed"))
+        else:
+            row.value = last
     db.commit()
     return result
 
@@ -233,7 +249,7 @@ def hrm_reports(db: Session = Depends(get_db), _: User = Depends(require_admin))
     from app.models.attendance_record import AttendanceRecord
     from app.models.performance_score import PerformanceScore
 
-    today = date.today()
+    today = today_pkt()
     week_ago = today - timedelta(days=7)
     task_stats = TaskService(db).dashboard_stats()
     employee_count = db.query(func.count(Employee.id)).filter(Employee.status == "active").scalar() or 0

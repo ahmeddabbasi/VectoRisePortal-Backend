@@ -12,10 +12,11 @@ from app.models.employee import Employee
 from app.models.lead import Lead
 from app.models.sync_run import SyncRun
 from app.models.target import Target
+from app.core.time import today_pkt
 
 
 def parse_period(period: str, custom_start: date | None = None, custom_end: date | None = None) -> tuple[date | None, date | None]:
-    today = date.today()
+    today = today_pkt()
     period = (period or "all").lower()
     if period == "today":
         return today, today
@@ -145,7 +146,7 @@ class MetricsService:
     ) -> list[dict[str, Any]]:
         start, end = parse_period(period)
         if not start or not end:
-            start, end = date.today().replace(day=1), date.today()
+            start, end = today_pkt().replace(day=1), today_pkt()
         q = self._activity_query(start, end, employee, category)
         rows = (
             q.with_entities(Activity.activity_date, Activity.activity_type, func.count(Activity.id))

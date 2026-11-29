@@ -46,7 +46,7 @@ TASK_STATUSES = {
 EMPLOYEE_TASK_STATUSES = {"not_started", "in_progress", "blocked", "completed"}
 EXCEPTION_REVIEW = {"under_review", "approved", "rejected", "resolved"}
 SCHEDULE_REVIEW = {"approved", "rejected"}
-ATTENDANCE_STATUSES = {"on_time", "late", "early", "absent", "incomplete", "on_leave"}
+ATTENDANCE_STATUSES = {"on_time", "late", "early", "absent", "incomplete", "on_leave", "unscheduled"}
 
 
 def sanitize_untrusted(value: str, *, max_length: int, allow_newlines: bool = True) -> str:

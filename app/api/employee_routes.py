@@ -37,6 +37,7 @@ from app.services.notifications import NotificationService
 from app.services.performance import PerformanceService
 from app.services.schedule import ScheduleService
 from app.services.tasks import TaskService
+from app.core.time import today_pkt
 
 router = APIRouter(prefix="/api/employee", tags=["employee"])
 
@@ -56,8 +57,10 @@ def employee_dashboard(user: User = Depends(require_employee), db: Session = Dep
     attendance_svc = AttendanceService(db)
     task_svc = TaskService(db)
     schedule_svc = ScheduleService(db)
-    today = date.today()
-    record = attendance_svc.get_or_create_record(employee.id, today)
+    today = today_pkt()
+    record = attendance_svc._get_record(employee.id, today)
+    gate = attendance_svc.gate_view(employee.id)
+    described = attendance_svc.describe(record)
     week_start = today - timedelta(days=today.weekday())
     schedules = schedule_svc.get_week_schedules(employee.id, week_start + timedelta(days=7))
     task_summary = task_svc.task_summary(employee.id)
@@ -66,8 +69,13 @@ def employee_dashboard(user: User = Depends(require_employee), db: Session = Dep
     return {
         "date": today.isoformat(),
         "employee": {"id": employee.id, "name": employee.name, "job_title": employee.job_title},
-        "attendance": AttendanceRecordOut.model_validate(record),
-        "is_checked_in": bool(record.check_in_at and not record.check_out_at),
+        "attendance": AttendanceRecordOut.model_validate(record) if record else None,
+        "attendance_text": described["headline"] if record and record.check_in_at else gate["message"],
+        "attendance_detail": described["detail"],
+        "scheduled_label": described["scheduled"] or (f"Scheduled {gate['scheduled_label']}" if gate.get("scheduled_label") else None),
+        "hours_label": described["hours_label"],
+        "schedule_state": gate,
+        "is_checked_in": bool(record and record.check_in_at and not record.check_out_at),
         "tasks": task_summary,
         "tasks_today": [TaskOut.model_validate(task) for task in tasks_today],
         "schedule_submitted": len(schedules) > 0,
@@ -86,6 +94,7 @@ def get_profile(user: User = Depends(require_employee), db: Session = Depends(ge
         employee_code=employee.employee_code,
         name=employee.name,
         email=employee.email,
+        notification_email=employee.notification_email,
         phone=employee.phone,
         job_title=employee.job_title,
         department_id=employee.department_id,
@@ -100,7 +109,9 @@ def get_profile(user: User = Depends(require_employee), db: Session = Depends(ge
 @router.put("/profile", response_model=EmployeeOut)
 def update_profile(payload: ProfileUpdate, user: User = Depends(require_employee), db: Session = Depends(get_db)):
     employee = _require_employee_record(user, db)
-    if payload.phone is not None:
+    if "notification_email" in payload.model_fields_set:
+        employee.notification_email = payload.notification_email
+    if "phone" in payload.model_fields_set:
         employee.phone = payload.phone
     AuditService(db).log("profile_updated", user, "employee", employee.id)
     db.commit()
@@ -116,6 +127,10 @@ def check_in(user: User = Depends(require_employee), db: Session = Depends(get_d
         "status": result["status"],
         "record": AttendanceRecordOut.model_validate(result["record"]),
         "notice": result.get("notice"),
+        "headline": result.get("headline"),
+        "detail": result.get("detail"),
+        "scheduled": result.get("scheduled"),
+        "hours_label": result.get("hours_label"),
     }
 
 
@@ -128,14 +143,28 @@ def check_out(user: User = Depends(require_employee), db: Session = Depends(get_
         "status": result["status"],
         "record": AttendanceRecordOut.model_validate(result["record"]),
         "notice": result.get("notice"),
+        "headline": result.get("headline"),
+        "detail": result.get("detail"),
+        "scheduled": result.get("scheduled"),
+        "hours_label": result.get("hours_label"),
     }
 
 
 @router.get("/attendance", response_model=list[AttendanceRecordOut])
 def my_attendance(user: User = Depends(require_employee), db: Session = Depends(get_db)):
     employee = _require_employee_record(user, db)
-    records = AttendanceService(db).list_records(employee.id, start=date.today() - timedelta(days=90))
-    return records
+    service = AttendanceService(db)
+    records = service.list_records(employee.id, start=today_pkt() - timedelta(days=90))
+    result = []
+    for record in records:
+        out = AttendanceRecordOut.model_validate(record)
+        copy = service.describe(record)
+        out.hours_label = copy["hours_label"]
+        out.attendance_text = copy["headline"]
+        out.attendance_detail = copy["detail"]
+        out.scheduled_label = copy["scheduled"]
+        result.append(out)
+    return result
 
 
 @router.post("/schedule/submit")
@@ -286,7 +315,7 @@ def mark_notification_read(notification_id: int, user: User = Depends(require_em
 @router.get("/performance")
 def my_performance(user: User = Depends(require_employee), db: Session = Depends(get_db)):
     employee = _require_employee_record(user, db)
-    end = date.today()
+    end = today_pkt()
     start = end - timedelta(days=30)
     metrics = PerformanceService(db).employee_metrics(employee.id, start, end)
     from app.models.performance_score import PerformanceScore
@@ -328,6 +357,7 @@ def _document_payload(doc, task: Task, employee_name: str | None):
         "size_bytes": doc.size_bytes,
         "created_at": doc.created_at,
         "expires_at": doc.expires_at,
+        "kind": getattr(doc, "kind", "submission"),
         "download_path": f"/api/media/tasks/{doc.stored_name}",
     }
 

@@ -188,10 +188,54 @@ def migrate_schema():
         _add_column_if_missing("task_documents", "content BLOB")
     else:
         _add_column_if_missing("task_documents", "content BYTEA")
+    _add_column_if_missing("task_documents", "kind VARCHAR(20) NOT NULL DEFAULT 'submission'")
+    _add_column_if_missing("attendance_records", "weekly_schedule_id INTEGER")
+    _add_column_if_missing("attendance_records", "grace_minutes INTEGER")
+    _add_column_if_missing("attendance_records", "minutes_late INTEGER")
+    _add_column_if_missing("attendance_records", "minutes_short INTEGER")
+    _add_column_if_missing("attendance_records", "overtime_minutes INTEGER")
+    _add_column_if_missing("attendance_records", "scheduled_start_time VARCHAR(5)")
+    _add_column_if_missing("attendance_records", "scheduled_end_time VARCHAR(5)")
+    if _db_url.startswith("sqlite"):
+        _add_column_if_missing("attendance_records", "unscheduled_day INTEGER NOT NULL DEFAULT 0")
+        _add_column_if_missing("attendance_records", "pre_schedule INTEGER")
+    else:
+        _add_column_if_missing("attendance_records", "unscheduled_day BOOLEAN NOT NULL DEFAULT FALSE")
+        _add_column_if_missing("attendance_records", "pre_schedule BOOLEAN")
+    _add_column_if_missing("employees", "notification_email VARCHAR(255)")
+    _add_column_if_missing("push_subscriptions", "device_label VARCHAR(80)")
+    _add_column_if_missing("push_subscriptions", "platform VARCHAR(40)")
 
     if not _db_url.startswith("sqlite"):
-
         _ensure_postgres_indexes()
+        _promote_timestamptz()
+
+
+def _promote_timestamptz():
+    """Interpret existing naive timestamps as UTC. Does not move the instant."""
+    with engine.begin() as conn:
+        rows = conn.execute(
+            text(
+                """
+                SELECT table_name, column_name
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND data_type = 'timestamp without time zone'
+                """
+            )
+        ).all()
+        skip = {"scheduled_start", "scheduled_end"}
+        for table, column in rows:
+            if column in skip:
+                continue
+            if not table.replace("_", "").isalnum() or not column.replace("_", "").isalnum():
+                continue
+            conn.execute(
+                text(
+                    f'ALTER TABLE "{table}" ALTER COLUMN "{column}" TYPE timestamptz '
+                    f"""USING "{column}" AT TIME ZONE 'UTC'"""
+                )
+            )
 
 
 

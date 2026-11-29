@@ -57,6 +57,32 @@ DEFAULT_SETTINGS = {
 
     "oversight_review_period_days": ("30", "Days between performance reviews for each direct report"),
 
+    "schedule_gate_enabled": ("false", "Block check-in unless that day has an approved schedule"),
+
+    "schedule_carry_over": ("false", "Reuse the previous approved week when this week has none"),
+
+    "early_check_in_minutes": ("60", "Minutes before the scheduled start that check-in opens"),
+
+    "min_shift_hours": ("4", "Shortest shift an employee can schedule"),
+
+    "max_shift_hours": ("12", "Longest shift an employee can schedule"),
+
+    "weekly_submit_deadline_weekday": ("6", "Weekday the next-week schedule is due (0=Mon, 6=Sun)"),
+
+    "weekly_submit_deadline_time": ("21:00", "Pakistan time the next-week schedule is due"),
+
+    "schedule_reminder_friday": ("17:00", "Friday reminder time for a missing schedule"),
+
+    "schedule_reminder_sunday": ("18:00", "Sunday reminder time for a missing schedule"),
+
+    "off_day_check_in": ("allow_and_flag", "Off-day check-in: allow_and_flag or block"),
+
+    "open_checkin_policy": ("flag_incomplete", "Open check-in at day end: flag_incomplete"),
+
+    "eod_cutoff_time": ("23:59", "Pakistan time the end-of-day attendance job runs"),
+
+    "ios_require_home_screen": ("false", "Block the iPhone browser tab until the portal is installed"),
+
 }
 
 
@@ -119,11 +145,15 @@ class SettingsService:
 
 
 
+    def get_bool(self, key: str, default: bool = False) -> bool:
+        raw = self.get(key, "true" if default else "false").strip().lower()
+        return raw in {"1", "true", "yes", "on"}
+
     def get_all(self) -> dict[str, str]:
 
         self._load_cache()
 
-        return dict(self._cache)
+        return {key: self._cache.get(key, default) for key, (default, _) in DEFAULT_SETTINGS.items()}
 
 
 
@@ -131,9 +161,28 @@ class SettingsService:
         if key not in DEFAULT_SETTINGS:
             raise HTTPException(status_code=400, detail="Unknown setting")
         cleaned = sanitize_untrusted(str(value), max_length=40, allow_newlines=False)
-        if key in {"default_start_time", "default_end_time"}:
+        clocks = {
+            "default_start_time",
+            "default_end_time",
+            "weekly_submit_deadline_time",
+            "schedule_reminder_friday",
+            "schedule_reminder_sunday",
+            "eod_cutoff_time",
+        }
+        flags = {"schedule_gate_enabled", "schedule_carry_over", "ios_require_home_screen"}
+        if key in clocks:
             if not valid_clock(cleaned):
                 raise HTTPException(status_code=400, detail="Enter a time as HH:MM")
+        elif key in flags:
+            if cleaned.lower() not in {"true", "false"}:
+                raise HTTPException(status_code=400, detail="Use true or false")
+            cleaned = cleaned.lower()
+        elif key == "off_day_check_in":
+            if cleaned not in {"allow_and_flag", "block"}:
+                raise HTTPException(status_code=400, detail="Off-day check-in must be allow_and_flag or block")
+        elif key == "open_checkin_policy":
+            if cleaned != "flag_incomplete":
+                raise HTTPException(status_code=400, detail="Open check-ins are flagged incomplete")
         elif key == "working_days":
             if not valid_working_days(cleaned):
                 raise HTTPException(status_code=400, detail="Working days must be unique numbers from 0 to 6")
@@ -153,11 +202,19 @@ class SettingsService:
                 number = int(cleaned)
             except ValueError:
                 raise HTTPException(status_code=400, detail="Setting must be a whole number")
-            upper = 23 if key == "schedule_deadline_hour" else 6 if key == "schedule_deadline_day" else 168
-            if key.startswith("weight_") or key.endswith("_penalty"):
+            upper = 168
+            if key in {"schedule_deadline_hour"}:
+                upper = 23
+            elif key in {"schedule_deadline_day", "weekly_submit_deadline_weekday"}:
+                upper = 6
+            elif key.startswith("weight_") or key.endswith("_penalty"):
                 upper = 100
+            elif key == "early_check_in_minutes":
+                upper = 720
             elif "grace" in key or key == "default_break_minutes":
                 upper = 240
+            elif key in {"min_shift_hours", "max_shift_hours"}:
+                upper = 24
             elif key.startswith("daily_"):
                 upper = 24
             if number < 0 or number > upper:

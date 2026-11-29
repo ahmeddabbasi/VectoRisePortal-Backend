@@ -4,6 +4,34 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 VIOLATIONS: dict[str, dict] = {
+    "SCHEDULE_NOT_APPROVED": {
+        "title": "No approved schedule",
+        "message": "Check-in needs an approved schedule for today.",
+        "steps": [
+            "Open My Weekly Schedule and submit this week.",
+            "Wait for an admin to approve it.",
+        ],
+        "link": "/employee/schedule",
+        "severity": "error",
+    },
+    "DAY_NOT_SCHEDULED": {
+        "title": "Not a working day",
+        "message": "Today is not a scheduled working day.",
+        "steps": [
+            "Ask an admin if this day should be a working day.",
+        ],
+        "link": "/employee/schedule",
+        "severity": "error",
+    },
+    "CHECK_IN_TOO_EARLY": {
+        "title": "Check-in is not open yet",
+        "message": "Check-in opens closer to your scheduled start.",
+        "steps": [
+            "Come back when check-in opens.",
+        ],
+        "link": "/employee/attendance",
+        "severity": "error",
+    },
     "check_in_window_closed": {
         "title": "Check-in window closed",
         "message": "You tried to check in after the allowed grace period. Your check-in was not recorded.",
@@ -48,7 +76,7 @@ VIOLATIONS: dict[str, dict] = {
     },
     "late_check_in": {
         "title": "Late check-in recorded",
-        "message": "You checked in after your scheduled start time but within the grace period.",
+        "message": "You checked in after the grace period. The late arrival was recorded.",
         "steps": [
             "Your attendance is marked as late for today.",
             "If there was a valid reason, go to My Exceptions and add an explanation.",

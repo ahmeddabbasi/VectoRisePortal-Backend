@@ -28,20 +28,44 @@ def _purge_documents():
         db.close()
 
 
-def _run_daily_jobs():
-    from app.services.attendance_jobs import AttendanceJobService
+def catch_up_daily_jobs() -> None:
+    from app.models.system_setting import SystemSetting
 
+    result = {}
     db = SessionLocal()
     try:
+        from app.services.attendance_jobs import AttendanceJobService
+
         result = AttendanceJobService(db).run_daily_jobs()
         from app.services.oversight_alerts import run_oversight_alerts
 
         result["oversight_alerts"] = run_oversight_alerts(db)
+        last = result.get("last_pkt_date")
+        if last:
+            row = db.query(SystemSetting).filter(SystemSetting.key == "daily_jobs_last_pkt_date").one_or_none()
+            if row is None:
+                db.add(SystemSetting(key="daily_jobs_last_pkt_date", value=last, description="Last Pakistan date the daily jobs completed"))
+            else:
+                row.value = last
         db.commit()
         logger.info("Daily jobs completed: %s", result)
     except Exception:
         db.rollback()
         logger.exception("Daily jobs failed")
+    finally:
+        db.close()
+
+
+def _run_reminders() -> None:
+    from app.services.weekly_schedule import WeeklyScheduleService
+
+    db = SessionLocal()
+    try:
+        WeeklyScheduleService(db).send_due_reminders()
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Schedule reminders failed")
     finally:
         db.close()
 
@@ -68,12 +92,33 @@ def start_scheduler() -> BackgroundScheduler:
     if _scheduler and _scheduler.running:
         return _scheduler
 
-    _scheduler = BackgroundScheduler(timezone="UTC")
+    hour, minute = settings.daily_jobs_hour, settings.daily_jobs_minute
+    db = SessionLocal()
+    try:
+        from app.services.settings_service import SettingsService
+
+        raw = SettingsService(db).get("eod_cutoff_time", "23:59")
+        hour, minute = (int(part) for part in raw.split(":"))
+    except Exception:
+        logger.exception("Using the default end-of-day clock")
+    finally:
+        db.close()
+    _scheduler = BackgroundScheduler(timezone="Asia/Karachi")
     _scheduler.add_job(
-        _run_daily_jobs,
-        CronTrigger(hour=settings.daily_jobs_hour, minute=settings.daily_jobs_minute),
+        catch_up_daily_jobs,
+        CronTrigger(hour=hour, minute=minute, timezone="Asia/Karachi"),
         id="daily_jobs",
         replace_existing=True,
+        misfire_grace_time=6 * 60 * 60,
+        coalesce=True,
+    )
+    _scheduler.add_job(
+        _run_reminders,
+        CronTrigger(minute=0, timezone="Asia/Karachi"),
+        id="schedule_reminders",
+        replace_existing=True,
+        misfire_grace_time=60 * 60,
+        coalesce=True,
     )
     _scheduler.add_job(
         _purge_documents,
@@ -90,9 +135,9 @@ def start_scheduler() -> BackgroundScheduler:
         )
     _scheduler.start()
     logger.info(
-        "Scheduler started (daily jobs at %02d:%02d UTC, sync every %s min)",
-        settings.daily_jobs_hour,
-        settings.daily_jobs_minute,
+        "Scheduler started (daily jobs at %02d:%02d PKT, sync every %s min)",
+        hour,
+        minute,
         settings.sync_interval_minutes if settings.enable_sync_scheduler else "disabled",
     )
     return _scheduler

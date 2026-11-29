@@ -4,6 +4,7 @@ from sqlalchemy import Date, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
+from app.core.time import now_utc
 
 
 class PerformanceScore(Base):
@@ -22,6 +23,6 @@ class PerformanceScore(Base):
     total_score: Mapped[float] = mapped_column(Float, default=0.0)
     breakdown: Mapped[str | None] = mapped_column(Text)
     penalties_applied: Mapped[float] = mapped_column(Float, default=0.0)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
     employee: Mapped["Employee"] = relationship(back_populates="performance_scores")

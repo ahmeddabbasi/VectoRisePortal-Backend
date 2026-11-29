@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.core.text_guard import normalize_email
 from app.models.user import User
+from app.core.time import now_utc
 
 pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
 _DUMMY_HASH = pwd_context.hash("timing-equalizer")
@@ -22,14 +23,14 @@ def verify_password(plain: str, hashed: str) -> bool:
 
 
 def create_access_token(subject: str, role: str, employee_id: int | None = None, token_version: int = 0) -> str:
-    expire = datetime.utcnow() + timedelta(minutes=settings.jwt_expire_minutes)
+    expire = now_utc() + timedelta(minutes=settings.jwt_expire_minutes)
     payload = {
         "sub": subject.lower(),
         "role": role,
         "employee_id": employee_id,
         "tv": int(token_version or 0),
         "typ": "access",
-        "iat": datetime.utcnow(),
+        "iat": now_utc(),
         "exp": expire,
     }
     return jwt.encode(payload, settings.jwt_secret, algorithm="HS256")

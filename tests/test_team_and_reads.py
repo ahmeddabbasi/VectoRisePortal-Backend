@@ -21,6 +21,7 @@ from app.models.employee import Employee
 from app.models.notification import Notification
 from app.models.user import User
 from app.services.auth import create_access_token, hash_password
+from app.core.time import now_utc
 
 
 def _headers(person: dict) -> dict[str, str]:
@@ -50,7 +51,7 @@ class TeamAndReadTests(unittest.TestCase):
                 title="Ada old",
                 message="Older unread",
                 is_read=False,
-                created_at=datetime.utcnow() - timedelta(days=10),
+                created_at=now_utc() - timedelta(days=10),
             )
             cls.ben_note = Notification(
                 user_id=cls.ben.id, title="Ben new", message="Unread for Ben", is_read=False

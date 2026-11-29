@@ -16,6 +16,11 @@ from app.api.hrm_routes import router as hrm_router
 from app.api.sales_routes import router as sales_router
 from app.api.team_routes import router as team_router
 from app.api.oversight_routes import router as oversight_router
+from app.api.push_routes import router as push_router
+from app.api.weekly_routes import admin_router as weekly_admin_router
+from app.api.weekly_routes import employee_router as weekly_employee_router
+from app.api.weekly_routes import holiday_router
+from app.api.weekly_routes import leave_router
 from app.bootstrap import ensure_google_credentials
 from app.config import settings
 from app.database import SessionLocal, init_db
@@ -28,6 +33,10 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    import threading
+    import time
+
+    started = time.perf_counter()
     ensure_google_credentials()
     init_db()
     settings.upload_path.mkdir(parents=True, exist_ok=True)
@@ -44,33 +53,36 @@ async def lifespan(app: FastAPI):
     else:
         logger.info("Database seed skipped (production mode)")
 
-    from app.services.activity_log import run_backfill
+    def _after_listen():
+        from app.services.activity_log import run_backfill
+        from app.services.scheduler import catch_up_daily_jobs
+        from app.services.task_files import purge_expired_task_documents
 
-    db = SessionLocal()
-    try:
-        run_backfill(db)
-        db.commit()
-    except Exception:
-        db.rollback()
-        logger.exception("Activity backfill failed")
-    finally:
-        db.close()
+        db = SessionLocal()
+        try:
+            run_backfill(db)
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("Activity backfill failed")
+        finally:
+            db.close()
+        db = SessionLocal()
+        try:
+            removed = purge_expired_task_documents(db)
+            db.commit()
+            if removed:
+                logger.info("Removed %s expired task documents", removed)
+        except Exception:
+            db.rollback()
+            logger.exception("Expired document cleanup failed")
+        finally:
+            db.close()
+        catch_up_daily_jobs()
 
-    from app.services.task_files import purge_expired_task_documents
-
-    db = SessionLocal()
-    try:
-        removed = purge_expired_task_documents(db)
-        db.commit()
-        if removed:
-            logger.info("Removed %s expired task documents", removed)
-    except Exception:
-        db.rollback()
-        logger.exception("Expired document cleanup failed")
-    finally:
-        db.close()
-
+    threading.Thread(target=_after_listen, name="startup-maintenance", daemon=True).start()
     start_scheduler()
+    logger.info("Startup ready in %.0f ms", (time.perf_counter() - started) * 1000)
     yield
     stop_scheduler()
 
@@ -115,6 +127,11 @@ app.include_router(notification_router)
 app.include_router(media_router)
 app.include_router(team_router)
 app.include_router(oversight_router)
+app.include_router(push_router)
+app.include_router(weekly_employee_router)
+app.include_router(weekly_admin_router)
+app.include_router(holiday_router)
+app.include_router(leave_router)
 
 
 def _record_error(request: Request, status_code: int, message: str) -> None:
@@ -164,4 +181,18 @@ async def unhandled_error(request: Request, exc: Exception):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "app": settings.app_name}
+    return {"status": "ok"}
+
+
+@app.get("/health/ready")
+def health_ready():
+    from sqlalchemy import text
+
+    from app.database import engine
+
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+    except Exception:
+        return JSONResponse(status_code=503, content={"status": "unavailable"})
+    return {"status": "ok"}
