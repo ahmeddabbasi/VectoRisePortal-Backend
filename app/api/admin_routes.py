@@ -424,7 +424,7 @@ def list_task_documents(db: Session = Depends(get_db), _: User = Depends(require
     rows = (
         db.query(TaskDocument, Task, Employee)
         .join(Task, Task.id == TaskDocument.task_id)
-        .join(Employee, Employee.id == Task.employee_id)
+        .join(Employee, Employee.id == Task.assigned_employee_id)
         .order_by(TaskDocument.id.desc())
         .limit(200)
         .all()

@@ -8,6 +8,7 @@ from app.models.chat import ChatConversation, ChatMessage, ChatParticipant
 from app.models.employee import Employee
 from app.models.user import User
 from app.core.time import now_utc
+from app.services.notifications import NotificationService
 
 
 class ChatService:
@@ -174,6 +175,14 @@ class ChatService:
             for m in rows
         ]
 
+    def display_name(self, user: User) -> str:
+        if user.employee_id:
+            employee = self.db.get(Employee, user.employee_id)
+            if employee and employee.name and employee.name.strip():
+                return " ".join(employee.name.split())[:80]
+        local = (user.email or "Someone").split("@", 1)[0].replace(".", " ").replace("_", " ").strip()
+        return " ".join(local.split()).title()[:80] or "Someone"
+
     def send_message(self, conversation_id: int, sender: User, body: str) -> ChatMessage:
         self._ensure_member(conversation_id, sender.id)
         msg = ChatMessage(conversation_id=conversation_id, sender_id=sender.id, body=body.strip())
@@ -181,7 +190,29 @@ class ChatService:
         conv = self.db.get(ChatConversation, conversation_id)
         if conv:
             conv.updated_at = now_utc()
+        self._notify_recipients(conversation_id, sender)
         return msg
+
+    def _notify_recipients(self, conversation_id: int, sender: User) -> None:
+        name = self.display_name(sender)
+        title = f"Message from {name}"[:255]
+        message = f"You received a message from {name}. Please open your portal."
+        notes = NotificationService(self.db)
+        for user_id in self._participant_ids(conversation_id):
+            if user_id == sender.id:
+                continue
+            recipient = self.db.get(User, user_id)
+            if not recipient or not recipient.is_active:
+                continue
+            home = "/admin/chat" if recipient.role == "admin" else "/employee/chat"
+            notes.create(
+                recipient.id,
+                title,
+                message,
+                "message",
+                f"{home}?conversation={conversation_id}",
+                to_account=True,
+            )
 
     def mark_read(self, conversation_id: int, user_id: int):
         self._ensure_member(conversation_id, user_id)

@@ -28,44 +28,36 @@ def inbox_path(link: str | None) -> str:
 
 def portal_url(link: str | None) -> str:
     base = (settings.portal_public_url or "https://portal.vectorise.dev").strip().rstrip("/")
-    return f"{base}{inbox_path(link)}"
+    if not base.startswith("https://") or "\\" in base:
+        base = "https://portal.vectorise.dev"
+    path = inbox_path(link) if link else ""
+    return f"{base}{path}" if path else base
 
 
 def compose(name: str, title: str, message: str, link: str | None) -> dict:
     who = " ".join((name or "there").split())[:100] or "there"
-    heading = " ".join((title or "New notification").split())[:255]
+    heading = " ".join((title or "Notification").split())[:255]
     body = " ".join((message or "").split())[:4000]
     url = portal_url(link)
-    subject = f"You have a notification on the VectoRise portal: {heading}"[:140]
-    text = (
-        f"Hello {who},\n\n"
-        "You have received a notification on your VectoRise portal.\n\n"
-        f"{heading}\n"
-        f"{body}\n\n"
-        "Open the portal and read this notification there.\n"
-        f"{url}\n"
-    )
+    subject = f"VectoRise: {heading}"[:140]
+    text = f"Hello {who},\n\n{heading}\n{body}\n\nOpen portal\n{url}\n"
     html = f"""<!DOCTYPE html>
 <html>
-<body style="margin:0;background:#eef4fb;font-family:Segoe UI,Arial,sans-serif;color:#0f1c2e;">
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#eef4fb;padding:32px 12px;">
+<body style="margin:0;background:#f4f8fb;font-family:Segoe UI,Arial,sans-serif;color:#0f1c2e;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f8fb;padding:32px 16px;">
     <tr><td align="center">
-      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#ffffff;border-radius:24px;overflow:hidden;border:1px solid rgba(15,28,46,0.08);">
-        <tr><td style="height:6px;background:#b6e23a;font-size:0;line-height:0;">&nbsp;</td></tr>
-        <tr><td style="background:#0f1c2e;padding:22px 28px;">
-          <p style="margin:0;color:#b6e23a;font-size:11px;letter-spacing:0.18em;text-transform:uppercase;">VectoRise</p>
-          <p style="margin:8px 0 0;color:#ffffff;font-size:22px;font-weight:700;">Workforce Portal</p>
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#ffffff;border:1px solid #cfdce7;border-radius:16px;overflow:hidden;">
+        <tr><td style="background:#0f1c2e;padding:28px 32px;">
+          <p style="margin:0;color:#ffffff;font-size:13px;letter-spacing:0.16em;text-transform:uppercase;">VectoRise</p>
+          <p style="margin:8px 0 0;color:#ffffff;font-size:22px;font-weight:600;line-height:1.3;">Workforce notification</p>
         </td></tr>
-        <tr><td style="padding:28px;">
-          <p style="margin:0 0 8px;color:#536788;font-size:12px;letter-spacing:0.14em;text-transform:uppercase;">Notification</p>
-          <p style="margin:0 0 16px;font-size:16px;line-height:1.5;">Hello {escape(who)},</p>
-          <p style="margin:0 0 18px;font-size:15px;line-height:1.5;">You have received a notification on your VectoRise portal.</p>
-          <p style="margin:0 0 8px;font-size:20px;font-weight:700;line-height:1.3;">{escape(heading)}</p>
-          <p style="margin:0 0 22px;font-size:15px;line-height:1.6;color:#0f1c2e;">{escape(body)}</p>
-          <p style="margin:0 0 22px;font-size:15px;line-height:1.5;">Open the portal and read this notification there.</p>
-          <a href="{escape(url, quote=True)}" style="display:inline-block;background:#0f1c2e;color:#ffffff;text-decoration:none;border-radius:999px;padding:12px 22px;font-weight:700;">Open the portal</a>
-          <p style="margin:18px 0 0;font-size:13px;line-height:1.5;color:#536788;word-break:break-all;">{escape(url)}</p>
+        <tr><td style="padding:32px;">
+          <p style="margin:0 0 20px;font-size:15px;line-height:1.5;">Hello {escape(who)},</p>
+          <p style="margin:0 0 12px;font-size:20px;font-weight:600;line-height:1.35;">{escape(heading)}</p>
+          <p style="margin:0 0 28px;font-size:15px;line-height:1.6;">{escape(body)}</p>
+          <a href="{escape(url, quote=True)}" style="display:inline-block;background:#0f7ef5;color:#ffffff;text-decoration:none;border-radius:999px;padding:12px 22px;font-weight:600;">Open portal</a>
         </td></tr>
+        <tr><td style="padding:0 32px 28px;color:#536788;font-size:12px;line-height:1.5;">VectoRise LLC</td></tr>
       </table>
     </td></tr>
   </table>
@@ -106,17 +98,28 @@ def deliver(to_email: str, to_name: str, content: dict) -> str:
         return "failed"
 
 
+def _saved_email(employee: Employee | None) -> str:
+    email = ((employee.notification_email if employee else None) or "").strip()
+    if employee and "@" in email and len(email) <= 255:
+        return email
+    return ""
+
+
 def send_for_user(db: Session, payload: dict) -> str:
     user = db.query(User).filter(User.id == payload["user_id"]).first()
-    if not user or not user.is_active or user.role != "employee":
+    if not user or not user.is_active:
         return "skipped"
-    if not user.employee_id:
+    employee = db.query(Employee).filter(Employee.id == user.employee_id).first() if user.employee_id else None
+    saved = _saved_email(employee)
+    if user.role == "employee":
+        email = saved
+    elif user.role == "admin" and payload.get("to_account"):
+        email = saved or (user.email or "").strip()
+    else:
         return "skipped"
-    employee = db.query(Employee).filter(Employee.id == user.employee_id).first()
-    email = ((employee.notification_email if employee else None) or "").strip()
-    if not employee or "@" not in email or len(email) > 255:
+    if "@" not in email or len(email) > 255:
         return "skipped"
-    name = employee.name or email.split("@", 1)[0]
+    name = (employee.name if employee and employee.name else "") or email.split("@", 1)[0]
     content = compose(name, str(payload.get("title") or ""), str(payload.get("message") or ""), payload.get("link"))
     return deliver(email, name, content)
 

@@ -29,6 +29,7 @@ class UserOut(BaseModel):
     name: str | None = None
     sales_access: bool = False
     can_review_tasks: bool = False
+    leads_team: bool = False
 
 
 class TokenResponse(BaseModel):
@@ -40,6 +41,7 @@ class TokenResponse(BaseModel):
     email: str
     sales_access: bool = False
     can_review_tasks: bool = False
+    leads_team: bool = False
 
 
 class LoginRequest(BaseModel):

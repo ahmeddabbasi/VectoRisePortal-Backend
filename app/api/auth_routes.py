@@ -9,6 +9,7 @@ from app.models.user import User
 from app.schemas.hrm import LoginRequest, PasswordChange, TokenResponse, UserOut
 from app.services.auth import authenticate_user, create_access_token, hash_password, verify_password
 from app.services.audit import AuditService
+from app.services.hierarchy import HierarchyService
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -36,7 +37,16 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
         email=user.email,
         sales_access=user.role == "admin" or bool(user.sales_access),
         can_review_tasks=user.role == "admin" or bool(user.can_review_tasks),
+        leads_team=_leads_team(db, user),
     )
+
+
+def _leads_team(db: Session, user: User) -> bool:
+    if user.role == "admin":
+        return True
+    if not user.employee_id:
+        return False
+    return bool(HierarchyService(db).report_ids(user.employee_id))
 
 
 @router.get("/me", response_model=UserOut)
@@ -51,6 +61,7 @@ def me(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
         name=employee.name if employee else None,
         sales_access=user.role == "admin" or bool(user.sales_access),
         can_review_tasks=user.role == "admin" or bool(user.can_review_tasks),
+        leads_team=_leads_team(db, user),
     )
 
 

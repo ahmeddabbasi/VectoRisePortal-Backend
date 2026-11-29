@@ -63,6 +63,9 @@ class TaskService:
             )
 
     def create_task(self, data: dict, assigned_by: User | None = None) -> Task:
+        employee = self.db.get(Employee, data["assigned_employee_id"])
+        if not employee:
+            raise HTTPException(status_code=404, detail="Choose an employee")
         task = Task(
             title=data["title"],
             description=data.get("description"),

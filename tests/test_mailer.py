@@ -32,14 +32,17 @@ class MailerTests(unittest.TestCase):
 
     def test_email_quotes_the_notification_and_opens_the_portal(self):
         content = compose("Ada <script>", "Schedule approved", "Your week was approved.", "/employee/schedule")
-        self.assertIn("You have received a notification", content["text"])
         self.assertIn("Schedule approved", content["text"])
         self.assertIn("Your week was approved.", content["text"])
-        self.assertIn("Open the portal and read this notification there.", content["text"])
+        self.assertEqual(content["text"].count("https://portal.vectorise.dev/employee/schedule"), 1)
         self.assertEqual(content["url"], "https://portal.vectorise.dev/employee/schedule")
+        self.assertNotIn("https://www.vectorise.dev", content["html"])
+        self.assertNotIn("https://www.vectorise.dev", content["text"])
         self.assertIn("Ada &lt;script&gt;", content["html"])
         self.assertNotIn("<script>", content["html"])
-        self.assertIn("https://portal.vectorise.dev/employee/schedule", content["html"])
+        self.assertNotIn("#b6e23a", content["html"])
+        self.assertEqual(content["html"].count("https://portal.vectorise.dev/employee/schedule"), 1)
+        self.assertIn(">Open portal</a>", content["html"])
 
     def test_missing_key_does_not_call_brevo(self):
         settings.brevo_api_key = ""
@@ -102,6 +105,22 @@ class MailerTests(unittest.TestCase):
                 sent = send_for_user(db, payload)
             self.assertEqual(sent, "ok")
             self.assertEqual(opened.call_args.args[0], "ada.inbox@example.com")
+            admin = User(
+                email="admin.mail@example.com",
+                hashed_password=hash_password("admin123"),
+                role="admin",
+                is_active=True,
+            )
+            db.add(admin)
+            db.commit()
+            with patch("app.services.mailer.deliver", return_value="ok") as opened:
+                skipped_admin = send_for_user(db, {**payload, "user_id": admin.id})
+            self.assertEqual(skipped_admin, "skipped")
+            opened.assert_not_called()
+            with patch("app.services.mailer.deliver", return_value="ok") as opened:
+                sent_admin = send_for_user(db, {**payload, "user_id": admin.id, "to_account": True})
+            self.assertEqual(sent_admin, "ok")
+            self.assertEqual(opened.call_args.args[0], "admin.mail@example.com")
         finally:
             db.close()
 
