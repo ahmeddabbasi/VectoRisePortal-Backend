@@ -3,6 +3,7 @@
 from datetime import date, datetime, time, timedelta
 
 from fastapi import HTTPException
+from sqlalchemy import case
 from sqlalchemy.orm import Session
 
 from app.core.time import (
@@ -509,29 +510,72 @@ class WeeklyScheduleService:
         return changes
 
     def queue(self) -> dict:
+        return self.list_reviews(status="pending", page=1, page_size=50)
+
+    def list_reviews(self, status: str = "all", search: str = "", week: date | None = None, page: int = 1, page_size: int = 20) -> dict:
+        visible = ("pending", "approved", "rejected")
+        query = self.db.query(WeeklySchedule).filter(WeeklySchedule.status.in_(visible))
+        if status in visible:
+            query = query.filter(WeeklySchedule.status == status)
+        if week:
+            query = query.filter(WeeklySchedule.week_start == week)
+        term = " ".join((search or "").split())
+        if term:
+            matched = [row.id for row in self.db.query(Employee.id).filter(Employee.name.ilike(f"%{term}%"))]
+            query = query.filter(WeeklySchedule.employee_id.in_(matched or [-1]))
+        total = query.count()
+        page = max(1, page)
+        page_size = min(50, max(1, page_size))
         rows = (
-            self.db.query(WeeklySchedule)
-            .filter(WeeklySchedule.status == "pending")
-            .order_by(WeeklySchedule.submitted_at.asc())
+            query.order_by(
+                case((WeeklySchedule.status == "pending", 0), else_=1),
+                WeeklySchedule.submitted_at.desc(),
+            )
+            .offset((page - 1) * page_size)
+            .limit(page_size)
             .all()
         )
-        names = {row.id: row.name for row in self.db.query(Employee).all()}
+        employees = {
+            row.id: row
+            for row in self.db.query(Employee).filter(Employee.id.in_({item.employee_id for item in rows} or [-1]))
+        }
+        reviewers = {
+            row.id: row
+            for row in self.db.query(User).filter(User.id.in_({item.reviewed_by for item in rows if item.reviewed_by} or [-1]))
+        }
+        reviewer_names = {}
+        for user in reviewers.values():
+            person = self.db.get(Employee, user.employee_id) if user.employee_id else None
+            reviewer_names[user.id] = person.name if person and person.name else user.email
         items = []
         for row in rows:
-            employee = self.db.get(Employee, row.employee_id)
+            employee = employees.get(row.employee_id)
             items.append(
                 {
                     "schedule_id": row.id,
                     "employee_id": row.employee_id,
-                    "employee_name": employee.name if employee else names.get(row.employee_id),
+                    "employee_name": employee.name if employee else "Employee",
                     "week_start": row.week_start.isoformat(),
+                    "status": row.status,
                     "is_late_submission": row.is_late_submission,
                     "submitted_at": row.submitted_at.isoformat() if row.submitted_at else None,
+                    "reviewed_by": reviewer_names.get(row.reviewed_by),
+                    "reviewed_at": format_pkt(row.reviewed_at) if row.reviewed_at else None,
+                    "review_note": row.review_note,
                     "days": [self._day_payload(day) for day in sorted(row.days, key=lambda item: item.work_date)],
                     "diff": self._diff(row),
                 }
             )
-        return {"count": len(items), "items": items}
+        pending_count = self.db.query(WeeklySchedule).filter(WeeklySchedule.status == "pending").count()
+        return {
+            "count": pending_count,
+            "pending_count": pending_count,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "pages": max(1, (total + page_size - 1) // page_size),
+            "items": items,
+        }
 
     def missing(self) -> dict:
         today = today_pkt()

@@ -150,6 +150,15 @@ class WeeklyScheduleTests(unittest.TestCase):
         allowed = self.client.get(f"/api/employee/weekly-schedule/read/{self.ids['ada']['employee_id']}", headers=_headers(self.ids["lead"]))
         self.assertEqual(allowed.status_code, 200, allowed.text)
         self.assertFalse(allowed.json()["next_week"]["editable"])
+        listed = self.client.get("/api/hrm/weekly-schedules?status=all&search=Ada", headers=_headers(self.ids["admin"]))
+        self.assertEqual(listed.status_code, 200, listed.text)
+        body = listed.json()
+        statuses = {item["schedule_id"]: item["status"] for item in body["items"]}
+        self.assertEqual(statuses.get(again.json()["schedule_id"]), "rejected")
+        self.assertEqual(statuses.get(resubmit.json()["schedule_id"]), "approved")
+        approved_row = next(item for item in body["items"] if item["schedule_id"] == resubmit.json()["schedule_id"])
+        self.assertTrue(approved_row["reviewed_at"])
+        self.assertTrue(approved_row["reviewed_by"])
 
     def test_grace_and_tuesday_hours(self):
         self._approve("ada", date(2026, 11, 30))

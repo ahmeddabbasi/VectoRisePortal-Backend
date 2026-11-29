@@ -2,7 +2,7 @@ import csv
 import io
 from datetime import date
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -95,8 +95,16 @@ def withdraw_weekly_schedule(schedule_id: int, user: User = Depends(require_empl
 
 
 @admin_router.get("")
-def approval_queue(_: User = Depends(require_admin), db: Session = Depends(get_db)):
-    return WeeklyScheduleService(db).queue()
+def approval_queue(
+    status: str = Query("all"),
+    search: str = Query(""),
+    week: date | None = Query(None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=50),
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    return WeeklyScheduleService(db).list_reviews(status, search, week, page, page_size)
 
 
 @admin_router.get("/missing")
