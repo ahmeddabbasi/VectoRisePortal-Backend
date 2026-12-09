@@ -29,7 +29,7 @@ from reportlab.platypus import (
 
 from app.core.time import format_duration, format_pkt, now_utc
 
-REPORT_MARK = b"VRReport 2"
+REPORT_MARK = b"VRReport 3"
 TASK_CAP = 12
 PROJECT_CAP = 8
 
@@ -48,7 +48,7 @@ GRACE = Color(15 / 255, 126 / 255, 245 / 255, alpha=0.16)
 
 LEFT = 14 * mm
 RIGHT = 14 * mm
-TOP = 20 * mm
+TOP = 22 * mm
 BOTTOM = 16 * mm
 PAGE_W, PAGE_H = A4
 
@@ -104,7 +104,7 @@ def build_weekly_pdf(pack: dict) -> bytes:
         bottomMargin=BOTTOM,
         title="Weekly Performance Report",
         author="VectoRise LLC",
-        subject="VRReport 2",
+        subject="VRReport 3",
     )
     doc.build(_story(pack, doc.width), canvasmaker=lambda filename, **kwargs: _ReportCanvas(filename, meta=meta, **kwargs))
     return buffer.getvalue()
@@ -469,8 +469,8 @@ class _ReportCanvas(canvas.Canvas):
         super().__init__(*args, **kwargs)
         self.setTitle("Weekly Performance Report")
         self.setAuthor("VectoRise LLC")
-        self.setSubject("VRReport 2")
-        self.setCreator("VRReport 2")
+        self.setSubject("VRReport 3")
+        self.setCreator("VRReport 3")
 
     def showPage(self):
         self._saved_page_states.append(dict(self.__dict__))
@@ -486,16 +486,16 @@ class _ReportCanvas(canvas.Canvas):
 
     def _chrome(self, count: int) -> None:
         self.saveState()
-        band = 16 * mm
+        band = 18 * mm
         self.setFillColor(NAVY)
         self.rect(0, PAGE_H - band, PAGE_W, band, stroke=0, fill=1)
-        logo = 9 * mm
-        logo_x = 12 * mm
+        logo = 13 * mm
+        logo_x = 8 * mm
         logo_y = PAGE_H - (band + logo) / 2
         _draw_logo(self, logo_x, logo_y, logo)
         self.setFont("Jakarta-Bold", 11)
-        word_x = logo_x + logo + 2.4 * mm
-        word_y = PAGE_H - band / 2 - 3.4
+        word_x = logo_x + logo + 2.6 * mm
+        word_y = PAGE_H - band / 2 - 3.2
         self.setFillColor(white)
         self.drawString(word_x, word_y, "Vecto")
         word_x += self.stringWidth("Vecto", "Jakarta-Bold", 11)
@@ -506,10 +506,10 @@ class _ReportCanvas(canvas.Canvas):
             week = f"{week}  ·  Provisional" if week else "Provisional"
         self.setFillColor(white)
         self.setFont("Jakarta", 8)
-        self.drawRightString(PAGE_W - 12 * mm, PAGE_H - 6.4 * mm, "Weekly Performance Report")
+        self.drawRightString(PAGE_W - 12 * mm, PAGE_H - 7 * mm, "Weekly Performance Report")
         self.setFillColor(Color(1, 1, 1, alpha=0.8))
         self.setFont("Jakarta", 7.5)
-        self.drawRightString(PAGE_W - 12 * mm, PAGE_H - 10.4 * mm, week[:90])
+        self.drawRightString(PAGE_W - 12 * mm, PAGE_H - 11.6 * mm, week[:90])
         self.setFillColor(HexColor("#E7EEF5"))
         self.rect(0, 0, PAGE_W, 12 * mm, stroke=0, fill=1)
         self.setFillColor(MUTED)
@@ -519,7 +519,7 @@ class _ReportCanvas(canvas.Canvas):
         self.drawRightString(PAGE_W - 12 * mm, 5 * mm, f"Page {self.getPageNumber()} of {count}")
         self.setFillColor(HexColor("#E7EEF5"))
         self.setFont("Helvetica", 1)
-        self.drawString(2, 2, "VRReport 2")
+        self.drawString(2, 2, "VRReport 3")
         self.restoreState()
 
 
@@ -971,7 +971,22 @@ def _logo_image() -> ImageReader:
 
 
 def _draw_logo(canvas_, x: float, y: float, size: float) -> None:
-    canvas_.drawImage(_logo_image(), x, y, width=size, height=size, mask="auto", preserveAspectRatio=True, anchor="c")
+    try:
+        image = _logo_image()
+    except OSError:
+        return
+    canvas_.saveState()
+    try:
+        clip = canvas_.beginPath()
+        clip.roundRect(x, y, size, size, 1.6 * mm)
+        canvas_.clipPath(clip, stroke=0, fill=0)
+        canvas_.setFillColor(HexColor("#000000"))
+        canvas_.rect(x, y, size, size, stroke=0, fill=1)
+        canvas_.drawImage(image, x, y, width=size, height=size, preserveAspectRatio=True, anchor="c")
+    except Exception:
+        return
+    finally:
+        canvas_.restoreState()
 
 
 def _draw_mark(canvas_, x: float, y: float, kind: str, color, size: float = 7) -> None:
