@@ -11,6 +11,7 @@ from reportlab.lib.enums import TA_LEFT
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
+from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
@@ -470,25 +471,30 @@ class _ReportCanvas(canvas.Canvas):
 
     def _chrome(self, count: int) -> None:
         self.saveState()
+        band = 16 * mm
         self.setFillColor(NAVY)
-        self.rect(0, PAGE_H - 16 * mm, PAGE_W, 16 * mm, stroke=0, fill=1)
-        _draw_logo(self, 12 * mm, PAGE_H - 12.2 * mm, 8 * mm)
+        self.rect(0, PAGE_H - band, PAGE_W, band, stroke=0, fill=1)
+        logo = 9 * mm
+        logo_x = 12 * mm
+        logo_y = PAGE_H - (band + logo) / 2
+        _draw_logo(self, logo_x, logo_y, logo)
+        self.setFont("Jakarta-Bold", 11)
+        word_x = logo_x + logo + 2.4 * mm
+        word_y = PAGE_H - band / 2 - 3.4
         self.setFillColor(white)
-        self.setFont("Jakarta-Bold", 9)
-        word_x = 22 * mm
-        self.drawString(word_x, PAGE_H - 8.6 * mm, "Vecto")
-        word_x += self.stringWidth("Vecto", "Jakarta-Bold", 9)
-        self.setFillColor(BLUE_SOFT)
-        self.drawString(word_x, PAGE_H - 8.6 * mm, "Rise")
-        self.setFillColor(white)
-        self.setFont("Jakarta", 8)
-        self.drawRightString(PAGE_W - 12 * mm, PAGE_H - 7.6 * mm, "Weekly Performance Report")
+        self.drawString(word_x, word_y, "Vecto")
+        word_x += self.stringWidth("Vecto", "Jakarta-Bold", 11)
+        self.setFillColor(Color(1, 1, 1, alpha=0.8))
+        self.drawString(word_x, word_y, "Rise")
         week = self.meta.get("week_line") or ""
         if self.meta.get("provisional"):
             week = f"{week}  ·  Provisional" if week else "Provisional"
-        self.setFillColor(BLUE_SOFT)
+        self.setFillColor(white)
+        self.setFont("Jakarta", 8)
+        self.drawRightString(PAGE_W - 12 * mm, PAGE_H - 6.4 * mm, "Weekly Performance Report")
+        self.setFillColor(Color(1, 1, 1, alpha=0.8))
         self.setFont("Jakarta", 7.5)
-        self.drawRightString(PAGE_W - 12 * mm, PAGE_H - 11.6 * mm, week[:90])
+        self.drawRightString(PAGE_W - 12 * mm, PAGE_H - 10.4 * mm, week[:90])
         self.setFillColor(HexColor("#E7EEF5"))
         self.rect(0, 0, PAGE_W, 12 * mm, stroke=0, fill=1)
         self.setFillColor(MUTED)
@@ -913,18 +919,19 @@ def _highlights(pack: dict, score: dict) -> list[str]:
     return lines[:6]
 
 
+_LOGO = None
+
+
+def _logo_image() -> ImageReader:
+    global _LOGO
+    if _LOGO is None:
+        path = Path(__file__).resolve().parents[1] / "assets" / "brand" / "v-logo.png"
+        _LOGO = ImageReader(str(path))
+    return _LOGO
+
+
 def _draw_logo(canvas_, x: float, y: float, size: float) -> None:
-    canvas_.saveState()
-    canvas_.setFillColor(BLUE)
-    canvas_.roundRect(x, y, size, size, size * 0.22, stroke=0, fill=1)
-    canvas_.setStrokeColor(white)
-    canvas_.setLineWidth(max(1.1, size * 0.11))
-    canvas_.setLineCap(1)
-    canvas_.setLineJoin(1)
-    inset = size * 0.28
-    canvas_.line(x + inset, y + size * 0.7, x + size / 2, y + size * 0.3)
-    canvas_.line(x + size / 2, y + size * 0.3, x + size - inset, y + size * 0.7)
-    canvas_.restoreState()
+    canvas_.drawImage(_logo_image(), x, y, width=size, height=size, mask="auto", preserveAspectRatio=True, anchor="c")
 
 
 def _draw_mark(canvas_, x: float, y: float, kind: str, color, size: float = 7) -> None:
