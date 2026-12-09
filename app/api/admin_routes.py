@@ -29,7 +29,7 @@ from app.services.attendance import AttendanceService
 from app.services.audit import AuditService
 from app.services.employee_admin import delete_employee as remove_employee
 from app.services.auth import hash_password
-from app.services.performance import PerformanceService
+from app.services.performance import PerformanceService, final_of, score_view
 from app.services.settings_service import DEFAULT_SETTINGS, SettingsService
 from app.services.tasks import TaskService
 from app.core.time import today_pkt
@@ -302,31 +302,70 @@ def create_evaluation(payload: HREvaluationIn, db: Session = Depends(get_db), ad
     return {"status": "ok", "id": evaluation.id}
 
 
+def _score_table(db: Session, period_start: date, period_end: date, employee_id: int | None = None) -> list[dict]:
+    from app.models.performance_score import PerformanceScore
+
+    people = db.query(Employee).options(joinedload(Employee.department)).filter(Employee.status == "active")
+    if employee_id:
+        people = people.filter(Employee.id == employee_id)
+    employees = people.order_by(Employee.name).all()
+    stored = (
+        db.query(PerformanceScore)
+        .filter(PerformanceScore.period_start == period_start, PerformanceScore.period_end == period_end, PerformanceScore.period_type == "weekly")
+        .order_by(PerformanceScore.id.desc())
+        .all()
+    )
+    current = {}
+    for row in stored:
+        current.setdefault(row.employee_id, row)
+    older = (
+        db.query(PerformanceScore)
+        .filter(PerformanceScore.period_end < period_start)
+        .order_by(PerformanceScore.period_end.desc(), PerformanceScore.id.desc())
+        .all()
+    )
+    previous = {}
+    for row in older:
+        if row.employee_id not in previous:
+            previous[row.employee_id] = final_of(row.total_score, row.penalties_applied)
+    return [score_view(current.get(person.id), person, previous.get(person.id), period_start, period_end) for person in employees]
+
+
+class PerformanceCalculateIn(BaseModel):
+    period_start: date
+    period_end: date
+    employee_ids: list[int] | None = None
+
+
 @router.get("/performance/scores")
 def list_performance_scores(
     employee_id: int | None = None,
-    limit: int = Query(50, le=200),
+    period_start: date | None = None,
+    period_end: date | None = None,
     db: Session = Depends(get_db),
     _: User = Depends(require_admin),
 ):
-    from app.models.performance_score import PerformanceScore
-    q = db.query(PerformanceScore)
-    if employee_id:
-        q = q.filter(PerformanceScore.employee_id == employee_id)
-    scores = q.order_by(PerformanceScore.created_at.desc()).limit(limit).all()
-    names = {e.id: e.name for e in db.query(Employee).all()}
-    return [
-        {
-            "id": s.id,
-            "employee_id": s.employee_id,
-            "employee_name": names.get(s.employee_id),
-            "period_start": s.period_start,
-            "period_end": s.period_end,
-            "total_score": s.total_score,
-            "breakdown": s.breakdown,
-        }
-        for s in scores
-    ]
+    end = period_end or today_pkt()
+    start = period_start or (end - timedelta(days=6))
+    return _score_table(db, start, end, employee_id)
+
+
+@router.post("/performance/calculate")
+def calculate_performance_period(
+    payload: PerformanceCalculateIn,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    if payload.period_end < payload.period_start:
+        raise HTTPException(status_code=400, detail="The period end is before the start")
+    people = db.query(Employee).filter(Employee.status == "active")
+    if payload.employee_ids:
+        people = people.filter(Employee.id.in_(payload.employee_ids))
+    service = PerformanceService(db)
+    for person in people.order_by(Employee.id).all():
+        service.calculate_score(person.id, payload.period_start, payload.period_end)
+    db.commit()
+    return {"scores": _score_table(db, payload.period_start, payload.period_end)}
 
 
 @router.get("/evaluations")

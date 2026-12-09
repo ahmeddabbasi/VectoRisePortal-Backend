@@ -15,6 +15,16 @@ TRACKING_NOTICE = (
     "While the portal is open, it records whether you are active, idle, or away from the tab. "
     "It does not read what you type, and it does not take screenshots."
 )
+PRESENCE_POLICY_VERSION = "1"
+
+
+def presence_acknowledged(user: User | None) -> bool:
+    if user is None:
+        return False
+    if user.presence_policy_version == PRESENCE_POLICY_VERSION:
+        return True
+    # An acknowledgement recorded before versions existed still covers this policy.
+    return bool(user.presence_ack_at) and not user.presence_policy_version
 
 
 class PresenceService:
@@ -83,6 +93,7 @@ class PresenceService:
 
     def acknowledge(self, user: User, now: datetime | None = None) -> None:
         user.presence_ack_at = as_utc(now or now_utc())
+        user.presence_policy_version = PRESENCE_POLICY_VERSION
 
     def snapshot(self, employee: Employee, now: datetime | None = None, user: User | None = None) -> dict:
         now = as_utc(now or now_utc())
@@ -121,7 +132,7 @@ class PresenceService:
             "break_allowance_seconds": cap,
             "break_remaining_seconds": remaining,
             "scheduled_seconds": scheduled,
-            "acknowledged": bool(user and user.presence_ack_at) if user else None,
+            "acknowledged": presence_acknowledged(user) if user else None,
             "notice": TRACKING_NOTICE,
             "open_started_at": as_utc(open_segment.started_at).isoformat() if open_segment else None,
         }

@@ -22,6 +22,7 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     last_active_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     presence_ack_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    presence_policy_version: Mapped[str | None] = mapped_column(String(20))
 
     employee: Mapped["Employee | None"] = relationship(back_populates="user")
     notifications: Mapped[list["Notification"]] = relationship(back_populates="user")

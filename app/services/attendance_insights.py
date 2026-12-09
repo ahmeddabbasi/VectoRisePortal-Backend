@@ -3,9 +3,9 @@
 from datetime import date, datetime, time, timedelta
 
 from fastapi import HTTPException
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
-from app.core.time import as_utc, format_clock, format_pkt, week_start_pkt
+from app.core.time import as_utc, format_clock, format_pkt, to_pkt, week_start_pkt
 from app.models.attendance_record import AttendanceRecord
 from app.models.employee import Employee
 from app.models.project import Project, ProjectMember
@@ -190,24 +190,35 @@ def week_pack(db: Session, employee: Employee, week: date) -> dict:
             "status": bucket,
             "minutes_late": record.minutes_late or 0 if record else 0,
             "minutes_short": record.minutes_short or 0 if record else 0,
+            "scheduled_minutes": _minutes_between(
+                record.scheduled_start_time if record else None,
+                record.scheduled_end_time if record else None,
+            ),
+            "scheduled_start_minutes": _clock_minutes(record.scheduled_start_time if record else None),
+            "check_in_minutes": _pkt_minutes(record.check_in_at if record else None),
+            "check_out_minutes": _pkt_minutes(record.check_out_at if record else None),
+            "grace_minutes": int(record.grace_minutes or 0) if record else 0,
+            "unscheduled": bool(getattr(record, "unscheduled_day", False)) if record else False,
         })
     punctual_base = summary["present"] + summary["late"]
     summary["punctuality"] = round(summary["present"] / punctual_base * 100, 1) if punctual_base else None
+    summary["scheduled_minutes"] = sum(day["scheduled_minutes"] for day in days)
+    summary["days_present"] = sum(1 for day in days if day["check_in"] not in {"", "—"})
     tasks = db.query(Task).filter(Task.assigned_employee_id == employee.id).all()
-    in_week = [task for task in tasks if _task_in_week(task, start, end)]
-    reviews = []
-    if in_week:
-        review_rows = db.query(TaskReview).filter(TaskReview.task_id.in_([task.id for task in in_week])).all()
-        titles = {task.id: task.title for task in in_week}
-        reviews = [{"title": titles.get(row.task_id, "Task"), "rating": row.rating} for row in review_rows]
+    in_week = sorted((task for task in tasks if _task_in_week(task, start, end)), key=lambda task: (task.due_date or date.max, task.id or 0))
+    reviews, items = _task_rows(db, in_week)
+    ratings = [row["rating"] for row in reviews if isinstance(row.get("rating"), (int, float))]
     project_ids = [row.project_id for row in db.query(ProjectMember.project_id).filter(ProjectMember.employee_id == employee.id)]
     owned = [row.id for row in db.query(Project.id).filter(Project.owner_employee_id == employee.id)]
     projects = db.query(Project).filter(Project.id.in_(set(project_ids + owned) or {0})).all()
     leads = HierarchyService(db).lead_ids(employee.id)
-    lead_names = [row.name for row in db.query(Employee).filter(Employee.id.in_(leads or [0]))]
+    lead_names = [row.name for row in db.query(Employee).filter(Employee.id.in_(leads or [0])).order_by(Employee.name)]
+    department = employee.department.name if employee.department else None
     return {
         "employee_name": employee.name,
+        "employee_code": employee.employee_code or "—",
         "job_title": employee.job_title or "Employee",
+        "department": department or "—",
         "team": ", ".join(lead_names) or "—",
         "week_start": start.isoformat(),
         "week_end": end.isoformat(),
@@ -218,10 +229,79 @@ def week_pack(db: Session, employee: Employee, week: date) -> dict:
             "completed": sum(1 for task in in_week if task.status == "completed"),
             "on_time": sum(1 for task in in_week if task.status == "completed" and task.completed_at and task.due_date and as_utc(task.completed_at).date() <= task.due_date),
             "overdue": sum(1 for task in in_week if task.due_date and task.due_date < end and task.status not in {"completed", "cancelled"}),
+            "average_rating": round(sum(ratings) / len(ratings), 1) if ratings else None,
             "reviews": reviews,
+            "items": items,
         },
-        "projects": [{"name": project.name, "status": project.status, "due": format_pkt(project.due_at) if project.due_at else "No due time"} for project in projects],
+        "projects": sorted(
+            ({"name": project.name, "status": project.status, "due": format_pkt(project.due_at) if project.due_at else "No due time"} for project in projects),
+            key=lambda project: project["name"],
+        ),
     }
+
+
+def _task_rows(db: Session, tasks: list[Task]) -> tuple[list[dict], list[dict]]:
+    if not tasks:
+        return [], []
+    review_rows = db.query(TaskReview).filter(TaskReview.task_id.in_([task.id for task in tasks])).order_by(TaskReview.id).all()
+    by_task: dict[int, list[TaskReview]] = {}
+    for row in review_rows:
+        by_task.setdefault(row.task_id, []).append(row)
+    user_ids = {row.reviewer_user_id for row in review_rows}
+    users = {}
+    if user_ids:
+        users = {
+            user.id: user
+            for user in db.query(User).options(joinedload(User.employee)).filter(User.id.in_(user_ids))
+        }
+
+    def reviewer_name(user_id: int) -> str:
+        user = users.get(user_id)
+        if user and user.employee and user.employee.name:
+            return user.employee.name
+        if user and user.email:
+            return user.email
+        return "Reviewer"
+
+    reviews: list[dict] = []
+    items: list[dict] = []
+    for task in tasks:
+        task_reviews = by_task.get(task.id, [])
+        latest = task_reviews[-1] if task_reviews else None
+        items.append({
+            "title": task.title,
+            "due": task.due_date.isoformat() if task.due_date else None,
+            "status": task.status,
+            "rating": latest.rating if latest else None,
+            "comment": latest.comments if latest else None,
+            "reviewer": reviewer_name(latest.reviewer_user_id) if latest else None,
+        })
+        for row in task_reviews:
+            reviews.append({
+                "title": task.title,
+                "rating": row.rating,
+                "comment": row.comments,
+                "reviewer": reviewer_name(row.reviewer_user_id),
+            })
+    return reviews, items
+
+
+def _clock_minutes(value: str | None) -> int | None:
+    if not value:
+        return None
+    try:
+        clock = time.fromisoformat(value[:5])
+    except ValueError:
+        return None
+    return clock.hour * 60 + clock.minute
+
+
+def _pkt_minutes(value: datetime | None) -> int | None:
+    instant = as_utc(value)
+    if instant is None:
+        return None
+    local = to_pkt(instant)
+    return local.hour * 60 + local.minute
 
 
 def _task_in_week(task: Task, start: date, end: date) -> bool:

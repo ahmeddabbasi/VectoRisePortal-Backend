@@ -30,6 +30,7 @@ class UserOut(BaseModel):
     sales_access: bool = False
     can_review_tasks: bool = False
     leads_team: bool = False
+    presence_acknowledged: bool = False
 
 
 class TokenResponse(BaseModel):
@@ -42,6 +43,7 @@ class TokenResponse(BaseModel):
     sales_access: bool = False
     can_review_tasks: bool = False
     leads_team: bool = False
+    presence_acknowledged: bool = False
 
 
 class LoginRequest(BaseModel):

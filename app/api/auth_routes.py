@@ -10,6 +10,7 @@ from app.schemas.hrm import LoginRequest, PasswordChange, TokenResponse, UserOut
 from app.services.auth import authenticate_user, create_access_token, hash_password, verify_password
 from app.services.audit import AuditService
 from app.services.hierarchy import HierarchyService
+from app.services.presence import presence_acknowledged
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -38,6 +39,7 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
         sales_access=user.role == "admin" or bool(user.sales_access),
         can_review_tasks=user.role == "admin" or bool(user.can_review_tasks),
         leads_team=_leads_team(db, user),
+        presence_acknowledged=presence_acknowledged(user),
     )
 
 
@@ -62,6 +64,7 @@ def me(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
         sales_access=user.role == "admin" or bool(user.sales_access),
         can_review_tasks=user.role == "admin" or bool(user.can_review_tasks),
         leads_team=_leads_team(db, user),
+        presence_acknowledged=presence_acknowledged(user),
     )
 
 

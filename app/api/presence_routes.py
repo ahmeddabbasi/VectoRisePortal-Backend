@@ -36,7 +36,9 @@ def _employee(user: User, db: Session) -> Employee:
 def heartbeat(payload: HeartbeatIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     employee = _employee(user, db)
     snapshot = PresenceService(db).heartbeat(employee, bool(payload.activity))
-    snapshot["acknowledged"] = bool(user.presence_ack_at)
+    from app.services.presence import presence_acknowledged
+
+    snapshot["acknowledged"] = presence_acknowledged(user)
     db.commit()
     return snapshot
 
@@ -69,7 +71,7 @@ def end_break(user: User = Depends(get_current_user), db: Session = Depends(get_
 def acknowledge(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     PresenceService(db).acknowledge(user)
     db.commit()
-    return {"acknowledged": True}
+    return {"acknowledged": True, "presence_acknowledged": True}
 
 
 @router.get("/api/attendance/charts")
@@ -139,11 +141,15 @@ def weekly_zip(
     db: Session = Depends(get_db),
 ):
     purge_expired(db)
-    content = WeeklyReportService(db).zip_for(user, week or today_pkt(), team)
+    content, failures = WeeklyReportService(db).zip_for(user, week or today_pkt(), team)
     db.commit()
     name = f"Reports_Week_{week_start_pkt(week or today_pkt()).isoformat()}.zip"
     return Response(
         content=content,
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{name}"', "Cache-Control": "private, no-store"},
+        headers={
+            "Content-Disposition": f'attachment; filename="{name}"',
+            "Cache-Control": "private, no-store",
+            "X-Report-Failures": str(len(failures)),
+        },
     )

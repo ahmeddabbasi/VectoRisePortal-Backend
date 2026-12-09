@@ -1,7 +1,7 @@
 from datetime import date
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user
@@ -88,6 +88,11 @@ async def assign_task_with_instructions(
     employee_id: int,
     title: str = Form(...),
     due_date: str | None = Form(None),
+    description: str | None = Form(None),
+    priority: str = Form("medium"),
+    task_type: str | None = Form("general"),
+    estimated_minutes: int | None = Form(None),
+    notes: str | None = Form(None),
     files: list[UploadFile] = File(...),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -96,6 +101,26 @@ async def assign_task_with_instructions(
     from app.services.task_files import document_limits, limit_instruction_uploads, read_instruction_upload
 
     HierarchyService(db).require_leads(user, employee_id)
+    parsed_due = None
+    if due_date:
+        try:
+            parsed_due = date.fromisoformat(due_date)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Choose a valid due date") from exc
+    try:
+        payload = TaskCreate(
+            title=title,
+            description=description or None,
+            priority=priority or "medium",
+            assigned_employee_id=employee_id,
+            due_date=parsed_due,
+            estimated_minutes=estimated_minutes,
+            task_type=task_type or "general",
+            notes=notes or None,
+        )
+    except ValidationError as exc:
+        message = exc.errors()[0].get("msg", "Check the task details")
+        raise HTTPException(status_code=422, detail=str(message)) from exc
     _byte_limit, max_files = document_limits(db)
     uploads = [item for item in files if item.filename]
     if not uploads or len(uploads) > max_files:
@@ -105,16 +130,9 @@ async def assign_task_with_instructions(
     for upload in uploads:
         prepared.append(await read_instruction_upload(0, upload, db))
     try:
-        task = TaskService(db).create_task(
-            {
-                "title": title,
-                "assigned_employee_id": employee_id,
-                "due_date": date.fromisoformat(due_date) if due_date else None,
-                "priority": "medium",
-                "attachment_count": len(prepared),
-            },
-            user,
-        )
+        data = payload.model_dump()
+        data["attachment_count"] = len(prepared)
+        task = TaskService(db).create_task(data, user)
         rows = []
         for item in prepared:
             item["stored_name"] = f"{task.id}_{item['stored_name'].split('_', 1)[-1]}"

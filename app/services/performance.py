@@ -1,7 +1,9 @@
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 
 from sqlalchemy.orm import Session
+
+from app.core.time import PKT, as_utc, now_utc
 
 from app.models.attendance_record import AttendanceRecord
 from app.models.employee import Employee
@@ -38,15 +40,13 @@ class PerformanceService:
         return round(score, 2), {"total_days": total, "on_time": on_time, "late": late, "incomplete": incomplete}
 
     def _task_score(self, employee_id: int, start: date, end: date) -> tuple[float, dict]:
-        tasks = (
-            self.db.query(Task)
-            .filter(
-                Task.assigned_employee_id == employee_id,
-                Task.created_at >= start,
-                Task.created_at <= end + timedelta(days=1),
-            )
-            .all()
-        )
+        start_at = datetime.combine(start, time.min, tzinfo=PKT)
+        end_at = datetime.combine(end + timedelta(days=1), time.min, tzinfo=PKT)
+        tasks = [
+            task
+            for task in self.db.query(Task).filter(Task.assigned_employee_id == employee_id).all()
+            if task.created_at and start_at <= as_utc(task.created_at) < end_at
+        ]
         if not tasks:
             return 0.0, {"assigned": 0, "completed": 0, "overdue": 0}
         completed = sum(1 for t in tasks if t.status == TaskStatus.COMPLETED)
@@ -133,20 +133,35 @@ class PerformanceService:
             "total": round(total, 2),
         }
 
-        record = PerformanceScore(
-            employee_id=employee_id,
-            period_start=period_start,
-            period_end=period_end,
-            period_type=period_type,
-            attendance_score=att_score,
-            task_completion_score=task_score,
-            deadline_score=deadline_score,
-            schedule_score=sched_score,
-            evaluation_score=eval_score,
-            total_score=round(total, 2),
-            breakdown=json.dumps(breakdown),
+        total_score = round(total, 2)
+        record = (
+            self.db.query(PerformanceScore)
+            .filter(
+                PerformanceScore.employee_id == employee_id,
+                PerformanceScore.period_start == period_start,
+                PerformanceScore.period_end == period_end,
+                PerformanceScore.period_type == period_type,
+            )
+            .order_by(PerformanceScore.id.desc())
+            .first()
         )
-        self.db.add(record)
+        if record is None:
+            record = PerformanceScore(
+                employee_id=employee_id,
+                period_start=period_start,
+                period_end=period_end,
+                period_type=period_type,
+            )
+            self.db.add(record)
+        record.attendance_score = att_score
+        record.task_completion_score = task_score
+        record.deadline_score = deadline_score
+        record.schedule_score = sched_score
+        record.evaluation_score = eval_score
+        record.total_score = total_score
+        record.penalties_applied = float(record.penalties_applied or 0)
+        record.breakdown = json.dumps(breakdown, sort_keys=True)
+        record.created_at = now_utc()
         return record
 
     def employee_metrics(self, employee_id: int, start: date, end: date) -> dict:
@@ -161,3 +176,137 @@ class PerformanceService:
             "task_score": task_score,
             "schedule_score": sched_score,
         }
+
+
+def final_of(total: float | None, penalties: float | None) -> float:
+    """Same clamp the scores page uses: auto score minus stored penalties, kept between 0 and 100."""
+    return round(min(100.0, max(0.0, float(total or 0) - float(penalties or 0))), 2)
+
+
+def score_view(score: PerformanceScore | None, employee: Employee, previous: float | None, period_start: date, period_end: date) -> dict:
+    department = employee.department.name if employee.department else None
+    base = {
+        "employee_id": employee.id,
+        "employee_name": employee.name,
+        "department_name": department,
+        "period_start": period_start.isoformat(),
+        "period_end": period_end.isoformat(),
+        "adjustments": 0,
+        "adjustment_notes": [],
+    }
+    if score is None:
+        return {
+            **base,
+            "id": None,
+            "stored": False,
+            "auto_score": None,
+            "deductions": 0,
+            "final_score": None,
+            "attendance_score": None,
+            "task_on_time": None,
+            "trend": None,
+            "calculated_at": None,
+            "components": [],
+        }
+    auto = round(float(score.total_score or 0), 2)
+    deductions = round(float(score.penalties_applied or 0), 2)
+    final = final_of(auto, deductions)
+    breakdown = {}
+    if score.breakdown:
+        try:
+            breakdown = json.loads(score.breakdown)
+        except json.JSONDecodeError:
+            breakdown = {}
+    components = []
+    for key, label in (
+        ("attendance", "Attendance"),
+        ("task_completion", "Tasks completed"),
+        ("deadline", "Deadlines"),
+        ("schedule", "Schedule submission"),
+        ("evaluation", "Evaluation"),
+    ):
+        item = (breakdown.get("scores") or {}).get(key) or {}
+        components.append({"key": key, "label": label, "score": item.get("score"), "detail": item.get("detail") or {}})
+    task_detail = ((breakdown.get("scores") or {}).get("task_completion") or {}).get("detail") or {}
+    assigned = int(task_detail.get("assigned") or 0)
+    completed = int(task_detail.get("completed") or 0)
+    trend = None if previous is None else round(final - previous, 2)
+    return {
+        **base,
+        "id": score.id,
+        "stored": True,
+        "auto_score": auto,
+        "deductions": deductions,
+        "final_score": final,
+        "attendance_score": round(float(score.attendance_score or 0), 2),
+        "task_on_time": round((completed / assigned) * 100, 2) if assigned else None,
+        "trend": trend,
+        "calculated_at": score.created_at.isoformat() if score.created_at else None,
+        "components": components,
+        "weights": (breakdown.get("weights") or {}),
+    }
+
+
+def stored_report_score(db: Session, employee: Employee, period_start: date, period_end: date) -> dict:
+    """Read the stored weekly score. Downloading a report does not calculate a new one."""
+    rows = (
+        db.query(PerformanceScore)
+        .filter(PerformanceScore.employee_id == employee.id, PerformanceScore.period_type == "weekly")
+        .order_by(PerformanceScore.id.desc())
+        .all()
+    )
+    by_start: dict[date, PerformanceScore] = {}
+    for row in rows:
+        by_start.setdefault(row.period_start, row)
+    current = by_start.get(period_start) if period_end == period_start + timedelta(days=6) else None
+    if current is not None and current.period_end != period_end:
+        current = None
+    previous_week = by_start.get(period_start - timedelta(days=7))
+    previous = final_of(previous_week.total_score, previous_week.penalties_applied) if previous_week and previous_week.period_end == period_start - timedelta(days=1) else None
+    view = score_view(current, employee, previous, period_start, period_end)
+    weights = view.get("weights") or {}
+    for component in view["components"]:
+        component["weight"] = weights.get(component["key"])
+    view["previous_week"] = previous
+    view["weeks"] = []
+    for offset in range(7, -1, -1):
+        start = period_start - timedelta(days=7 * offset)
+        found = by_start.get(start)
+        score = None
+        if found is not None and found.period_end == start + timedelta(days=6):
+            score = final_of(found.total_score, found.penalties_applied)
+        view["weeks"].append({"week_start": start.isoformat(), "final_score": score})
+    view["team_average"] = _team_average(db, employee, period_start, period_end)
+    return view
+
+
+def _team_average(db: Session, employee: Employee, period_start: date, period_end: date) -> float | None:
+    if not employee.department_id:
+        return None
+    peer_ids = [
+        row.id
+        for row in db.query(Employee.id).filter(
+            Employee.department_id == employee.department_id,
+            Employee.status == "active",
+            Employee.id != employee.id,
+        )
+    ]
+    if not peer_ids:
+        return None
+    rows = (
+        db.query(PerformanceScore)
+        .filter(
+            PerformanceScore.employee_id.in_(peer_ids),
+            PerformanceScore.period_start == period_start,
+            PerformanceScore.period_end == period_end,
+            PerformanceScore.period_type == "weekly",
+        )
+        .order_by(PerformanceScore.id.desc())
+        .all()
+    )
+    seen: dict[int, float] = {}
+    for row in rows:
+        seen.setdefault(row.employee_id, final_of(row.total_score, row.penalties_applied))
+    if not seen:
+        return None
+    return round(sum(seen.values()) / len(seen), 2)
