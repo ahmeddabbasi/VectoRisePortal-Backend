@@ -191,9 +191,30 @@ class AttendanceService:
         self.db.flush()
         return record
 
+    def previous_open_checkout(self, employee_id: int, work_date: date) -> AttendanceRecord | None:
+        return (
+            self.db.query(AttendanceRecord)
+            .filter(
+                AttendanceRecord.employee_id == employee_id,
+                AttendanceRecord.work_date < work_date,
+                AttendanceRecord.check_in_at.isnot(None),
+                AttendanceRecord.check_out_at.is_(None),
+            )
+            .order_by(AttendanceRecord.work_date.desc())
+            .first()
+        )
+
     def check_in(self, employee: Employee, user: User | None = None) -> dict:
         now = now_utc()
         work_date = today_pkt()
+        previous = self.previous_open_checkout(employee.id, work_date)
+        if previous:
+            raise_violation(
+                self.db,
+                "CHECKOUT_MISSING_PREVIOUS_DAY",
+                status_code=403,
+                message=f"Check-in is paused because {previous.work_date.isoformat()} has no check-out. An admin can record it on Attendance.",
+            )
         record = self._get_record(employee.id, work_date, for_update=True)
         if record and record.check_in_at:
             raise_violation(self.db, "already_checked_in", status_code=400)
@@ -283,6 +304,9 @@ class AttendanceService:
         self.db.add(session)
         if user:
             self.audit.log("check_in", user, "attendance_record", record.id, None, {"check_in_at": now.isoformat()})
+        from app.services.presence import PresenceService
+
+        PresenceService(self.db).on_check_in(employee, record, now)
         self.db.flush()
         copy = self.describe(record)
         result = {"record": record, "status": check_in_status, "session": session, **copy}
@@ -340,6 +364,9 @@ class AttendanceService:
 
         if user:
             self.audit.log("check_out", user, "attendance_record", record.id, None, {"check_out_at": now.isoformat()})
+        from app.services.presence import PresenceService
+
+        PresenceService(self.db).on_check_out(employee, record, now)
         self.db.flush()
         result = {"record": record, "status": checkout_status, **self.describe(record)}
         if notice:

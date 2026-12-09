@@ -32,6 +32,16 @@ VIOLATIONS: dict[str, dict] = {
         "link": "/employee/attendance",
         "severity": "error",
     },
+    "CHECKOUT_MISSING_PREVIOUS_DAY": {
+        "title": "Previous check-out is missing",
+        "message": "Check-in is paused because an earlier work day has no check-out.",
+        "steps": [
+            "Ask an admin to record the missing check-out on Attendance.",
+            "After that check-out is saved, you can check in for today.",
+        ],
+        "link": "/employee/attendance",
+        "severity": "error",
+    },
     "check_in_window_closed": {
         "title": "Check-in window closed",
         "message": "You tried to check in after the allowed grace period. Your check-in was not recorded.",
@@ -62,6 +72,16 @@ VIOLATIONS: dict[str, dict] = {
             "If check-in is blocked, review My Exceptions for guidance.",
         ],
         "link": "/employee/dashboard",
+        "severity": "error",
+    },
+    "CHECKOUT_MISSING_PREVIOUS_DAY": {
+        "title": "Previous check-out is missing",
+        "message": "Check-in is paused because an earlier work day has no check-out.",
+        "steps": [
+            "Ask an admin to record the missing check-out on Attendance.",
+            "After that check-out is saved, you can check in for today.",
+        ],
+        "link": "/employee/attendance",
         "severity": "error",
     },
     "already_checked_out": {

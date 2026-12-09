@@ -12,6 +12,22 @@ logger = logging.getLogger(__name__)
 _scheduler: BackgroundScheduler | None = None
 
 
+def _purge_reports():
+    from app.services.weekly_report import purge_expired
+
+    db = SessionLocal()
+    try:
+        removed = purge_expired(db)
+        db.commit()
+        if removed:
+            logger.info("Removed %s expired weekly reports", removed)
+    except Exception:
+        db.rollback()
+        logger.exception("Weekly report cleanup failed")
+    finally:
+        db.close()
+
+
 def _purge_documents():
     from app.services.task_files import purge_expired_task_documents
 
@@ -52,6 +68,22 @@ def catch_up_daily_jobs() -> None:
     except Exception:
         db.rollback()
         logger.exception("Daily jobs failed")
+    finally:
+        db.close()
+
+
+def run_project_reminders() -> None:
+    from app.services.projects import ProjectService
+
+    db = SessionLocal()
+    try:
+        sent = ProjectService(db).run()
+        db.commit()
+        if sent:
+            logger.info("Sent %s project reminders", sent)
+    except Exception:
+        db.rollback()
+        logger.exception("Project reminders failed")
     finally:
         db.close()
 
@@ -121,25 +153,28 @@ def start_scheduler() -> BackgroundScheduler:
         coalesce=True,
     )
     _scheduler.add_job(
+        run_project_reminders,
+        IntervalTrigger(minutes=15),
+        id="project_reminders",
+        replace_existing=True,
+        misfire_grace_time=60 * 60,
+        coalesce=True,
+    )
+    _scheduler.add_job(
+        _purge_reports,
+        IntervalTrigger(hours=1),
+        id="purge_weekly_reports",
+        replace_existing=True,
+        coalesce=True,
+    )
+    _scheduler.add_job(
         _purge_documents,
         IntervalTrigger(hours=1),
         id="purge_task_documents",
         replace_existing=True,
     )
-    if settings.enable_sync_scheduler and settings.sync_interval_minutes > 0:
-        _scheduler.add_job(
-            _run_sync,
-            IntervalTrigger(minutes=settings.sync_interval_minutes),
-            id="google_sync",
-            replace_existing=True,
-        )
     _scheduler.start()
-    logger.info(
-        "Scheduler started (daily jobs at %02d:%02d PKT, sync every %s min)",
-        hour,
-        minute,
-        settings.sync_interval_minutes if settings.enable_sync_scheduler else "disabled",
-    )
+    logger.info("Scheduler started (daily jobs at %02d:%02d PKT)", hour, minute)
     return _scheduler
 
 

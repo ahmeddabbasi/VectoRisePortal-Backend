@@ -29,7 +29,6 @@ from app.services.attendance import AttendanceService
 from app.services.audit import AuditService
 from app.services.employee_admin import delete_employee as remove_employee
 from app.services.auth import hash_password
-from app.services.metrics import MetricsService
 from app.services.performance import PerformanceService
 from app.services.settings_service import DEFAULT_SETTINGS, SettingsService
 from app.services.tasks import TaskService
@@ -76,19 +75,12 @@ def _employee_out(emp: Employee) -> EmployeeOut:
 def admin_dashboard(db: Session = Depends(get_db), _: User = Depends(require_admin)):
     attendance = AttendanceService(db).today_summary()
     task_stats = TaskService(db).dashboard_stats()
-    sales_overview = MetricsService(db).overview("today")
     return {
         "workforce": attendance,
         "tasks": {
             "completed_today": task_stats["completed_today"],
             "overdue": task_stats["overdue"],
             "total_active": task_stats["total_active"],
-        },
-        "sales": {
-            "total_leads": sales_overview.get("total_leads", 0),
-            "emails_sent": sales_overview.get("emails_sent", 0),
-            "replies": sales_overview.get("replies", 0),
-            "meetings": sales_overview.get("meetings", 0),
         },
     }
 

@@ -1,0 +1,259 @@
+"""Aggregates shared by the charts, the performance page, and the weekly PDF."""
+
+from datetime import date, datetime, time, timedelta
+
+from fastapi import HTTPException
+from sqlalchemy.orm import Session
+
+from app.core.time import as_utc, format_clock, format_pkt, week_start_pkt
+from app.models.attendance_record import AttendanceRecord
+from app.models.employee import Employee
+from app.models.project import Project, ProjectMember
+from app.models.task import Task
+from app.models.task_review import TaskReview
+from app.models.user import User
+from app.models.weekly_schedule import WeeklySchedule, WeeklyScheduleDay
+from app.models.work_presence import WorkSegment
+from app.services.attendance_evaluation import _minutes_between, classify
+from app.services.hierarchy import HierarchyService
+
+
+def allowed_employee_ids(db: Session, user: User, employee_id: int | None, team: bool) -> list[int] | None:
+    hierarchy = HierarchyService(db)
+    if user.role == "admin":
+        if team and employee_id:
+            return hierarchy.report_ids(employee_id) or []
+        if employee_id:
+            return [employee_id]
+        return None
+    if not user.employee_id:
+        raise HTTPException(status_code=403, detail="You cannot view this attendance")
+    reports = hierarchy.report_ids(user.employee_id)
+    if team:
+        if not reports:
+            raise HTTPException(status_code=403, detail="You can only view your own attendance")
+        if employee_id and employee_id not in set(reports):
+            raise HTTPException(status_code=403, detail="That employee is outside your team")
+        return [employee_id] if employee_id else list(reports)
+    if employee_id and employee_id != user.employee_id:
+        raise HTTPException(status_code=403, detail="You can only view your own attendance")
+    return [user.employee_id]
+
+
+def _segment_minutes(db: Session, employee_id: int, work_date: date) -> dict[str, int]:
+    totals = {"work": 0, "idle": 0, "break": 0, "no_signal": 0}
+    rows = db.query(WorkSegment).filter(WorkSegment.employee_id == employee_id, WorkSegment.work_date == work_date)
+    for row in rows:
+        if row.kind not in totals or not row.ended_at:
+            continue
+        totals[row.kind] += max(0, int((as_utc(row.ended_at) - as_utc(row.started_at)).total_seconds() // 60))
+    return totals
+
+
+def chart_series(db: Session, user: User, start: date, end: date, employee_id: int | None, team: bool) -> dict:
+    if (end - start).days > 93:
+        raise HTTPException(status_code=422, detail="Choose a period of 93 days or less")
+    allowed = allowed_employee_ids(db, user, employee_id, team)
+    query = db.query(AttendanceRecord).filter(AttendanceRecord.work_date >= start, AttendanceRecord.work_date <= end)
+    if allowed is not None:
+        query = query.filter(AttendanceRecord.employee_id.in_(allowed or [0]))
+    days: dict[str, dict] = {}
+    cursor = start
+    while cursor <= end:
+        days[cursor.isoformat()] = {
+            "date": cursor.isoformat(),
+            "on_time": 0,
+            "late": 0,
+            "absent": 0,
+            "leave": 0,
+            "off": 0,
+            "present": 0,
+            "worked_minutes": 0,
+            "scheduled_minutes": 0,
+            "idle_minutes": 0,
+            "break_minutes": 0,
+            "check_in_offsets": [],
+        }
+        cursor += timedelta(days=1)
+    for record in query.all():
+        key = record.work_date.isoformat()
+        bucket = classify(record)
+        row = days[key]
+        if bucket == "late":
+            row["late"] += 1
+        elif bucket == "absent":
+            row["absent"] += 1
+        elif bucket == "on_leave":
+            row["leave"] += 1
+        elif bucket in {"off_day", "no_schedule"}:
+            row["off"] += 1
+        elif bucket == "present":
+            row["on_time"] += 1
+            row["present"] += 1
+        if bucket == "late":
+            row["present"] += 1
+        segments = _segment_minutes(db, record.employee_id, record.work_date)
+        row["worked_minutes"] += segments["work"] or (record.total_minutes or 0)
+        row["idle_minutes"] += segments["idle"]
+        row["break_minutes"] += segments["break"]
+        row["scheduled_minutes"] += _minutes_between(record.scheduled_start_time, record.scheduled_end_time)
+        if record.check_in_at and record.scheduled_start_time:
+            scheduled = datetime.combine(record.work_date, _clock(record.scheduled_start_time))
+            arrived = as_utc(record.check_in_at)
+            from app.core.time import to_pkt
+
+            local = to_pkt(arrived).replace(tzinfo=None)
+            row["check_in_offsets"].append(int((local - scheduled).total_seconds() // 60))
+    series = []
+    for row in days.values():
+        offsets = row.pop("check_in_offsets")
+        present = row["on_time"] + row["late"]
+        row["punctuality"] = round(row["on_time"] / present * 100, 1) if present else None
+        row["check_in_offset_avg"] = round(sum(offsets) / len(offsets), 1) if offsets else None
+        series.append(row)
+    return {"start": start.isoformat(), "end": end.isoformat(), "days": series}
+
+
+def schedule_board(db: Session, user: User, week: date, team_lead_id: int | None, search: str | None) -> dict:
+    start = week_start_pkt(week)
+    allowed = allowed_employee_ids(db, user, team_lead_id if user.role != "admin" else None, user.role != "admin")
+    if user.role == "admin" and team_lead_id:
+        allowed = HierarchyService(db).report_ids(team_lead_id) or []
+    people = db.query(Employee).filter(Employee.status == "active").order_by(Employee.name)
+    if allowed is not None:
+        people = people.filter(Employee.id.in_(allowed or [0]))
+    needle = (search or "").strip().lower()
+    rows = []
+    hours = [0] * 24
+    for person in people.all():
+        if needle and needle not in person.name.lower():
+            continue
+        approved = _schedule(db, person.id, start, "approved")
+        pending = None if approved else _schedule(db, person.id, start, "pending")
+        chosen = approved or pending
+        cells = []
+        for offset in range(7):
+            day = start + timedelta(days=offset)
+            item = _day_cell(chosen, day) if chosen else {"date": day.isoformat(), "off": True, "label": "No schedule"}
+            cells.append(item)
+            if item.get("start_hour") is not None:
+                for hour in range(item["start_hour"], item["end_hour"]):
+                    if 0 <= hour < 24:
+                        hours[hour] += 1
+        rows.append({
+            "employee_id": person.id,
+            "employee_name": person.name,
+            "status": chosen.status if chosen else "missing",
+            "pending": bool(pending),
+            "days": cells,
+        })
+    return {
+        "week_start": start.isoformat(),
+        "week_end": (start + timedelta(days=6)).isoformat(),
+        "employees": rows,
+        "overlap": [{"hour": hour, "people": count} for hour, count in enumerate(hours)],
+    }
+
+
+def week_pack(db: Session, employee: Employee, week: date) -> dict:
+    start = week_start_pkt(week)
+    end = start + timedelta(days=6)
+    records = {
+        row.work_date: row
+        for row in db.query(AttendanceRecord).filter(
+            AttendanceRecord.employee_id == employee.id,
+            AttendanceRecord.work_date >= start,
+            AttendanceRecord.work_date <= end,
+        )
+    }
+    days = []
+    summary = {"present": 0, "late": 0, "absent": 0, "on_leave": 0, "early": 0, "worked_minutes": 0, "idle_minutes": 0, "break_minutes": 0}
+    for offset in range(7):
+        day = start + timedelta(days=offset)
+        record = records.get(day)
+        segments = _segment_minutes(db, employee.id, day)
+        bucket = classify(record) if record else "no_schedule"
+        worked = segments["work"] or (record.total_minutes if record and record.total_minutes else 0)
+        if bucket in summary:
+            summary[bucket] += 1
+        summary["worked_minutes"] += worked
+        summary["idle_minutes"] += segments["idle"]
+        summary["break_minutes"] += segments["break"]
+        days.append({
+            "date": day.isoformat(),
+            "shift": f"{record.scheduled_start_time}–{record.scheduled_end_time}" if record and record.scheduled_start_time and record.scheduled_end_time else "—",
+            "check_in": format_pkt(record.check_in_at) if record and record.check_in_at else "—",
+            "check_out": format_pkt(record.check_out_at) if record and record.check_out_at else "—",
+            "worked_minutes": worked,
+            "break_minutes": segments["break"],
+            "idle_minutes": segments["idle"],
+            "status": bucket,
+            "minutes_late": record.minutes_late or 0 if record else 0,
+            "minutes_short": record.minutes_short or 0 if record else 0,
+        })
+    punctual_base = summary["present"] + summary["late"]
+    summary["punctuality"] = round(summary["present"] / punctual_base * 100, 1) if punctual_base else None
+    tasks = db.query(Task).filter(Task.assigned_employee_id == employee.id).all()
+    in_week = [task for task in tasks if _task_in_week(task, start, end)]
+    reviews = []
+    if in_week:
+        review_rows = db.query(TaskReview).filter(TaskReview.task_id.in_([task.id for task in in_week])).all()
+        titles = {task.id: task.title for task in in_week}
+        reviews = [{"title": titles.get(row.task_id, "Task"), "rating": row.rating} for row in review_rows]
+    project_ids = [row.project_id for row in db.query(ProjectMember.project_id).filter(ProjectMember.employee_id == employee.id)]
+    owned = [row.id for row in db.query(Project.id).filter(Project.owner_employee_id == employee.id)]
+    projects = db.query(Project).filter(Project.id.in_(set(project_ids + owned) or {0})).all()
+    leads = HierarchyService(db).lead_ids(employee.id)
+    lead_names = [row.name for row in db.query(Employee).filter(Employee.id.in_(leads or [0]))]
+    return {
+        "employee_name": employee.name,
+        "job_title": employee.job_title or "Employee",
+        "team": ", ".join(lead_names) or "—",
+        "week_start": start.isoformat(),
+        "week_end": end.isoformat(),
+        "days": days,
+        "summary": summary,
+        "tasks": {
+            "assigned": len(in_week),
+            "completed": sum(1 for task in in_week if task.status == "completed"),
+            "on_time": sum(1 for task in in_week if task.status == "completed" and task.completed_at and task.due_date and as_utc(task.completed_at).date() <= task.due_date),
+            "overdue": sum(1 for task in in_week if task.due_date and task.due_date < end and task.status not in {"completed", "cancelled"}),
+            "reviews": reviews,
+        },
+        "projects": [{"name": project.name, "status": project.status, "due": format_pkt(project.due_at) if project.due_at else "No due time"} for project in projects],
+    }
+
+
+def _task_in_week(task: Task, start: date, end: date) -> bool:
+    if task.due_date and start <= task.due_date <= end:
+        return True
+    if task.completed_at and start <= as_utc(task.completed_at).date() <= end:
+        return True
+    return False
+
+
+def _schedule(db: Session, employee_id: int, week: date, status: str) -> WeeklySchedule | None:
+    return (
+        db.query(WeeklySchedule)
+        .filter(WeeklySchedule.employee_id == employee_id, WeeklySchedule.week_start == week, WeeklySchedule.status == status)
+        .first()
+    )
+
+
+def _day_cell(schedule: WeeklySchedule, day: date) -> dict:
+    match = next((item for item in schedule.days if item.work_date == day), None)
+    if not match or not match.is_working_day:
+        return {"date": day.isoformat(), "off": True, "label": "Off"}
+    label = f"{format_clock(match.start_time)}–{format_clock(match.end_time)}" if match.start_time and match.end_time else "Working"
+    return {
+        "date": day.isoformat(),
+        "off": False,
+        "label": label,
+        "start_hour": match.start_time.hour if match.start_time else None,
+        "end_hour": match.end_time.hour if match.end_time else None,
+    }
+
+
+def _clock(value: str) -> time:
+    hour, minute = value.split(":")
+    return time(int(hour), int(minute))

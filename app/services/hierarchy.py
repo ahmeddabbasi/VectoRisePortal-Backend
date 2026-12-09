@@ -46,6 +46,30 @@ class HierarchyService:
             return True
         return self.leads(user.employee_id, task.assigned_employee_id)
 
+    def can_download_document(self, user: User, task) -> bool:
+        if user.role == "admin" or user.can_review_tasks:
+            return True
+        if not user.employee_id or task is None:
+            return False
+        if task.assigned_employee_id == user.employee_id or task.assigned_by_id == user.id:
+            return True
+        return self.leads(user.employee_id, task.assigned_employee_id)
+
+    def can_delete_document(self, user: User, task, document) -> bool:
+        if task is None or document is None or document.task_id != task.id:
+            return False
+        if user.role == "admin":
+            return True
+        if document.kind == "instruction":
+            return document.uploaded_by_user_id == user.id and task.assigned_by_id == user.id
+        closed = task.status in {"completed", "cancelled", "rejected"}
+        return (
+            not closed
+            and document.kind == "submission"
+            and document.uploaded_by_user_id == user.id
+            and user.employee_id == task.assigned_employee_id
+        )
+
     def can_download_instruction(self, user: User, task) -> bool:
         if user.role == "admin":
             return True

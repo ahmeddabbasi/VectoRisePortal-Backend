@@ -13,9 +13,11 @@ from app.api.employee_routes import router as employee_router
 from app.api.media_routes import router as media_router
 from app.api.notification_routes import router as notification_router
 from app.api.hrm_routes import router as hrm_router
-from app.api.sales_routes import router as sales_router
 from app.api.team_routes import router as team_router
+from app.api.attendance_routes import router as attendance_router
 from app.api.oversight_routes import router as oversight_router
+from app.api.project_routes import router as project_router
+from app.api.presence_routes import router as presence_router
 from app.api.push_routes import router as push_router
 from app.api.weekly_routes import admin_router as weekly_admin_router
 from app.api.weekly_routes import employee_router as weekly_employee_router
@@ -79,6 +81,9 @@ async def lifespan(app: FastAPI):
         finally:
             db.close()
         catch_up_daily_jobs()
+        from app.services.scheduler import run_project_reminders
+
+        run_project_reminders()
 
     threading.Thread(target=_after_listen, name="startup-maintenance", daemon=True).start()
     start_scheduler()
@@ -112,7 +117,9 @@ async def security_headers(request, call_next):
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
     response.headers["X-Permitted-Cross-Domain-Policies"] = "none"
-    if request.url.path.startswith("/api/auth") or request.url.path.startswith("/api/media"):
+    if request.url.path.startswith("/api/media"):
+        response.headers["Cache-Control"] = "private, no-store"
+    elif request.url.path.startswith("/api/auth"):
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -121,12 +128,14 @@ app.include_router(auth_router)
 app.include_router(admin_router)
 app.include_router(employee_router)
 app.include_router(hrm_router)
-app.include_router(sales_router)
 app.include_router(chat_router)
 app.include_router(notification_router)
 app.include_router(media_router)
 app.include_router(team_router)
 app.include_router(oversight_router)
+app.include_router(attendance_router)
+app.include_router(project_router)
+app.include_router(presence_router)
 app.include_router(push_router)
 app.include_router(weekly_employee_router)
 app.include_router(weekly_admin_router)

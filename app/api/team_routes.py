@@ -93,16 +93,17 @@ async def assign_task_with_instructions(
     db: Session = Depends(get_db),
 ):
     from app.services.activity_log import ActivityLogService
-    from app.services.task_files import INSTRUCTION_MAX_FILES, limit_instruction_uploads, read_instruction_upload
+    from app.services.task_files import document_limits, limit_instruction_uploads, read_instruction_upload
 
     HierarchyService(db).require_leads(user, employee_id)
+    _byte_limit, max_files = document_limits(db)
     uploads = [item for item in files if item.filename]
-    if not uploads or len(uploads) > INSTRUCTION_MAX_FILES:
-        raise HTTPException(status_code=400, detail=f"Attach between 1 and {INSTRUCTION_MAX_FILES} instruction files")
+    if not uploads or len(uploads) > max_files:
+        raise HTTPException(status_code=400, detail=f"Attach between 1 and {max_files} instruction files")
     limit_instruction_uploads(user.id)
     prepared = []
     for upload in uploads:
-        prepared.append(await read_instruction_upload(0, upload))
+        prepared.append(await read_instruction_upload(0, upload, db))
     try:
         task = TaskService(db).create_task(
             {
@@ -143,7 +144,7 @@ async def add_instructions(
     db: Session = Depends(get_db),
 ):
     from app.services.activity_log import ActivityLogService
-    from app.services.task_files import INSTRUCTION_MAX_FILES, limit_instruction_uploads, read_instruction_upload
+    from app.services.task_files import document_limits, limit_instruction_uploads, read_instruction_upload
 
     task = db.get(Task, task_id)
     if not task:
@@ -153,13 +154,14 @@ async def add_instructions(
         raise HTTPException(status_code=403, detail="Only the person who assigned this task can add instructions")
     existing = db.query(TaskDocument).filter(TaskDocument.task_id == task.id, TaskDocument.kind == "instruction").count()
     uploads = [item for item in files if item.filename]
-    if not uploads or existing + len(uploads) > INSTRUCTION_MAX_FILES:
-        raise HTTPException(status_code=400, detail=f"A task can have up to {INSTRUCTION_MAX_FILES} instruction files")
+    _byte_limit, max_files = document_limits(db)
+    if not uploads or existing + len(uploads) > max_files:
+        raise HTTPException(status_code=400, detail=f"A task can have up to {max_files} instruction files")
     limit_instruction_uploads(user.id)
     saved = []
     try:
         for upload in uploads:
-            saved.append(await read_instruction_upload(task.id, upload))
+            saved.append(await read_instruction_upload(task.id, upload, db))
         rows = []
         for item in saved:
             row = TaskDocument(task_id=task.id, uploaded_by_user_id=user.id, **item)
@@ -169,6 +171,15 @@ async def add_instructions(
         log = ActivityLogService(db)
         for row in rows:
             log.document_uploaded(user, task, row)
+        from app.services.notifications import NotificationService
+
+        NotificationService(db).notify_employee(
+            task.assigned_employee_id,
+            "New task instructions",
+            f"{len(rows)} instruction file{'s' if len(rows) != 1 else ''} added to {task.title}.",
+            "document",
+            "/employee/tasks",
+        )
         db.commit()
     except HTTPException:
         db.rollback()
@@ -192,8 +203,24 @@ def remove_instruction(
     document = db.get(TaskDocument, document_id)
     if not task or not document or document.task_id != task.id or document.kind != "instruction":
         raise HTTPException(status_code=404, detail="That instruction file was not found")
-    if not HierarchyService(db).can_change_instruction(user, task):
-        raise HTTPException(status_code=403, detail="Only the person who assigned this task can remove instructions")
+    if not HierarchyService(db).can_delete_document(user, task, document):
+        raise HTTPException(status_code=403, detail="You cannot remove that file")
+    ActivityLogService(db).document_removed(task, document.id, document.original_name, "removed", user)
+    db.delete(document)
+    db.commit()
+    return {"status": "removed"}
+
+
+@router.delete("/tasks/{task_id}/documents/{document_id}")
+def remove_document(task_id: int, document_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.services.activity_log import ActivityLogService
+
+    task = db.get(Task, task_id)
+    document = db.get(TaskDocument, document_id)
+    if not task or not document or document.task_id != task.id:
+        raise HTTPException(status_code=404, detail="That file was not found")
+    if not HierarchyService(db).can_delete_document(user, task, document):
+        raise HTTPException(status_code=403, detail="You cannot remove that file")
     ActivityLogService(db).document_removed(task, document.id, document.original_name, "removed", user)
     db.delete(document)
     db.commit()
@@ -209,9 +236,17 @@ def report_task_documents(task_id: int, user: User = Depends(get_current_user), 
         raise HTTPException(status_code=403, detail="You cannot view documents for that task")
     if purge_expired_task_documents(db):
         db.commit()
+    from app.models.employee import Employee
+
     docs = db.query(TaskDocument).filter(TaskDocument.task_id == task.id).order_by(TaskDocument.id.desc()).all()
-    return [
-        {
+    hierarchy = HierarchyService(db)
+    uploaders = {row.id: row for row in db.query(User).filter(User.id.in_({doc.uploaded_by_user_id for doc in docs} or {0})).all()}
+    employees = {row.id: row.name for row in db.query(Employee).all()} if docs else {}
+    result = []
+    for doc in docs:
+        uploader = uploaders.get(doc.uploaded_by_user_id)
+        uploader_name = employees.get(uploader.employee_id) if uploader and uploader.employee_id else (uploader.email if uploader else "Unknown")
+        result.append({
             "id": doc.id,
             "task_id": task.id,
             "original_name": doc.original_name,
@@ -220,10 +255,11 @@ def report_task_documents(task_id: int, user: User = Depends(get_current_user), 
             "created_at": doc.created_at,
             "expires_at": doc.expires_at,
             "kind": getattr(doc, "kind", "submission"),
+            "uploaded_by_name": uploader_name,
+            "can_delete": hierarchy.can_delete_document(user, task, doc),
             "download_path": f"/api/media/tasks/{doc.stored_name}",
-        }
-        for doc in docs
-    ]
+        })
+    return result
 
 
 @router.post("/tasks/{task_id}/reviews")

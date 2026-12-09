@@ -205,6 +205,7 @@ def migrate_schema():
     _add_column_if_missing("employees", "notification_email VARCHAR(255)")
     _add_column_if_missing("push_subscriptions", "device_label VARCHAR(80)")
     _add_column_if_missing("push_subscriptions", "platform VARCHAR(40)")
+    _add_column_if_missing("users", "presence_ack_at TIMESTAMP")
 
     if not _db_url.startswith("sqlite"):
         _ensure_postgres_indexes()

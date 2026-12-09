@@ -83,6 +83,28 @@ DEFAULT_SETTINGS = {
 
     "ios_require_home_screen": ("false", "Block the iPhone browser tab until the portal is installed"),
 
+    "project_reminder_offsets": ("4320,1440,180,0", "Minutes before a project due time to remind people"),
+
+    "project_overdue_daily": ("true", "Send a daily reminder after a project is overdue"),
+
+    "project_overdue_cap": ("14", "Maximum daily overdue reminders for one due date"),
+
+    "project_remind_owner": ("true", "Email the project owner"),
+
+    "project_remind_members": ("true", "Email assigned project members"),
+
+    "project_remind_lead": ("true", "Email the team lead of the owner and members"),
+
+    "document_max_mb": ("10", "Maximum task document size in MB"),
+
+    "document_max_per_kind": ("5", "Maximum instruction or submission files on one task"),
+
+    "idle_threshold_minutes": ("20", "Minutes without input before idle time starts"),
+
+    "idle_signal_gap_seconds": ("180", "Seconds without a heartbeat before the state is no signal"),
+
+    "manual_break_minutes": ("25", "Manual break allowance per Pakistan day"),
+
 }
 
 
@@ -169,7 +191,15 @@ class SettingsService:
             "schedule_reminder_sunday",
             "eod_cutoff_time",
         }
-        flags = {"schedule_gate_enabled", "schedule_carry_over", "ios_require_home_screen"}
+        flags = {
+            "schedule_gate_enabled",
+            "schedule_carry_over",
+            "ios_require_home_screen",
+            "project_overdue_daily",
+            "project_remind_owner",
+            "project_remind_members",
+            "project_remind_lead",
+        }
         if key in clocks:
             if not valid_clock(cleaned):
                 raise HTTPException(status_code=400, detail="Enter a time as HH:MM")
@@ -183,6 +213,19 @@ class SettingsService:
         elif key == "open_checkin_policy":
             if cleaned != "flag_incomplete":
                 raise HTTPException(status_code=400, detail="Open check-ins are flagged incomplete")
+        elif key == "project_reminder_offsets":
+            parts = []
+            for part in cleaned.split(","):
+                try:
+                    minutes = int(part.strip())
+                except ValueError:
+                    raise HTTPException(status_code=400, detail="Reminder offsets must be whole minutes, separated by commas")
+                if minutes < 0 or minutes > 43200:
+                    raise HTTPException(status_code=400, detail="Each reminder offset must be between 0 and 43200 minutes")
+                parts.append(str(minutes))
+            if not parts or len(parts) > 8:
+                raise HTTPException(status_code=400, detail="Use between 1 and 8 reminder offsets")
+            cleaned = ",".join(parts)
         elif key == "working_days":
             if not valid_working_days(cleaned):
                 raise HTTPException(status_code=400, detail="Working days must be unique numbers from 0 to 6")
@@ -217,6 +260,18 @@ class SettingsService:
                 upper = 24
             elif key.startswith("daily_"):
                 upper = 24
+            elif key == "project_overdue_cap":
+                upper = 90
+            elif key == "document_max_mb":
+                upper = 25
+            elif key == "document_max_per_kind":
+                upper = 20
+            elif key == "idle_threshold_minutes":
+                upper = 180
+            elif key == "idle_signal_gap_seconds":
+                upper = 900
+            elif key == "manual_break_minutes":
+                upper = 120
             if number < 0 or number > upper:
                 raise HTTPException(status_code=400, detail="Setting is outside the allowed range")
             cleaned = str(number)

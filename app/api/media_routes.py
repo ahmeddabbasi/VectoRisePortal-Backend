@@ -77,8 +77,7 @@ def task_document(filename: str, user: User = Depends(get_current_user), db: Ses
     if not task:
         raise HTTPException(status_code=404, detail="Not found")
     hierarchy = HierarchyService(db)
-    allowed = hierarchy.can_download_instruction(user, task) if getattr(doc, "kind", "submission") == "instruction" else hierarchy.can_view_task(user, task)
-    if not allowed:
+    if doc.task_id != task.id or not hierarchy.can_download_document(user, task):
         raise HTTPException(status_code=403, detail="You cannot view that document")
 
     download_name = _SAFE_NAME.sub("", doc.original_name).strip() or filename

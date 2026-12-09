@@ -7,7 +7,6 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 from fastapi import HTTPException, UploadFile
-from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from app.core.text_guard import image_extension, optional_text
@@ -34,32 +33,8 @@ def expiry_from(uploaded_at: datetime | None = None) -> datetime:
 
 
 def purge_expired_task_documents(db: Session) -> int:
-    now = now_utc()
-    cutoff = now - timedelta(days=RETENTION_DAYS)
-    rows = (
-        db.query(TaskDocument.id, TaskDocument.task_id, TaskDocument.original_name)
-        .filter(
-            TaskDocument.kind != "instruction",
-            or_(
-                and_(TaskDocument.expires_at.is_not(None), TaskDocument.expires_at <= now),
-                and_(TaskDocument.expires_at.is_(None), TaskDocument.created_at <= cutoff),
-            ),
-        )
-        .all()
-    )
-    if not rows:
-        return 0
-    from app.models.task import Task
-    from app.services.activity_log import ActivityLogService
-
-    log = ActivityLogService(db)
-    ids = []
-    for document_id, task_id, original_name in rows:
-        task = db.get(Task, task_id)
-        log.document_removed(task, document_id, original_name, "expired")
-        ids.append(document_id)
-    db.query(TaskDocument).filter(TaskDocument.id.in_(ids)).delete(synchronize_session=False)
-    return len(ids)
+    """Instruction and submission files stay in the database until removal is approved."""
+    return 0
 
 
 def _kind(content: bytes, filename: str) -> str:
@@ -96,6 +71,19 @@ async def read_task_upload(task_id: int, upload: UploadFile) -> dict:
 
 INSTRUCTION_MAX_BYTES = 10 * 1024 * 1024
 INSTRUCTION_MAX_FILES = 5
+
+
+def document_limits(db: Session | None = None) -> tuple[int, int]:
+    megabytes, count = 10, INSTRUCTION_MAX_FILES
+    if db is not None:
+        from app.services.settings_service import SettingsService
+
+        settings = SettingsService(db)
+        megabytes = settings.get_int("document_max_mb", 10) or 10
+        count = settings.get_int("document_max_per_kind", INSTRUCTION_MAX_FILES) or INSTRUCTION_MAX_FILES
+    megabytes = min(max(int(megabytes), 1), 25)
+    count = min(max(int(count), 1), 20)
+    return megabytes * 1024 * 1024, count
 _INSTRUCTION_TYPES = {
     "pdf": "application/pdf",
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -136,7 +124,7 @@ async def _read_capped(upload: UploadFile, limit: int) -> bytes:
             break
         total += len(chunk)
         if total > limit:
-            raise HTTPException(status_code=400, detail="Each instruction file must be 10 MB or smaller")
+            raise HTTPException(status_code=400, detail=f"Each file must be {max(limit // (1024 * 1024), 1)} MB or smaller")
         chunks.append(chunk)
     if total == 0:
         raise HTTPException(status_code=400, detail="The file is empty")
@@ -177,9 +165,20 @@ def limit_instruction_uploads(user_id: int) -> None:
     _RATE[user_id] = recent
 
 
-async def read_instruction_upload(task_id: int, upload: UploadFile) -> dict:
+async def read_submission_upload(task_id: int, upload: UploadFile, db: Session | None = None) -> dict:
+    saved = await read_instruction_upload(task_id, upload, db)
+    saved["kind"] = "submission"
+    saved["expires_at"] = None
+    return saved
+
+
+async def read_instruction_upload(task_id: int, upload: UploadFile, db: Session | None = None) -> dict:
+    declared = (upload.content_type or "").split(";", 1)[0].strip().lower()
+    if declared and declared not in set(_INSTRUCTION_TYPES.values()) | {"application/octet-stream"}:
+        raise HTTPException(status_code=400, detail="Instructions must be a PDF, DOC, or DOCX file")
     original, extension = _safe_instruction_name(upload.filename or "")
-    content = await _read_capped(upload, INSTRUCTION_MAX_BYTES)
+    limit, _count = document_limits(db)
+    content = await _read_capped(upload, limit)
     _instruction_kind(content, extension)
     scan_upload(content, original)
     return {

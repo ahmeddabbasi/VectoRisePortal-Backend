@@ -21,6 +21,7 @@ class User(Base):
     can_review_tasks: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     last_active_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    presence_ack_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     employee: Mapped["Employee | None"] = relationship(back_populates="user")
     notifications: Mapped[list["Notification"]] = relationship(back_populates="user")

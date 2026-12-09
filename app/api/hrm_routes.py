@@ -1,6 +1,6 @@
 from datetime import date
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from sqlalchemy.orm import Session
 
 from app.core.deps import require_admin
@@ -121,6 +121,50 @@ def list_all_tasks(
         out.checklist_items = [ChecklistItemOut.model_validate(i) for i in items]
         result.append(out)
     return result
+
+
+@router.post("/tasks/{task_id}/documents")
+async def upload_admin_task_document(
+    task_id: int,
+    file: UploadFile = File(...),
+    kind: str = Form("submission"),
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    from fastapi import HTTPException
+    from app.models.task_document import TaskDocument
+    from app.services.activity_log import ActivityLogService
+    from app.services.notifications import NotificationService
+    from app.services.task_files import document_limits, limit_instruction_uploads, read_instruction_upload, read_submission_upload
+
+    task = db.get(Task, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    if kind not in {"instruction", "submission"}:
+        raise HTTPException(status_code=422, detail="Choose instruction or submission")
+    _byte_limit, max_files = document_limits(db)
+    existing = db.query(TaskDocument).filter(TaskDocument.task_id == task.id, TaskDocument.kind == kind).count()
+    if existing >= max_files:
+        raise HTTPException(status_code=400, detail=f"A task can have up to {max_files} {kind} files")
+    limit_instruction_uploads(admin.id)
+    saved = await (read_instruction_upload if kind == "instruction" else read_submission_upload)(task.id, file, db)
+    doc = TaskDocument(task_id=task.id, uploaded_by_user_id=admin.id, **saved)
+    db.add(doc)
+    db.flush()
+    ActivityLogService(db).document_uploaded(admin, task, doc)
+    notes = NotificationService(db)
+    if kind == "instruction":
+        notes.notify_employee(task.assigned_employee_id, "New task instructions", f"An instruction file was added to {task.title}.", "document", "/employee/tasks")
+    else:
+        notes.notify_employee(task.assigned_employee_id, "Task file uploaded", f"A file was added to {task.title}.", "document", "/employee/tasks")
+        if task.assigned_by_id and task.assigned_by_id != admin.id:
+            assigner = db.get(User, task.assigned_by_id)
+            if assigner and assigner.is_active:
+                link = "/admin/tasks" if assigner.role == "admin" else "/employee/team"
+                notes.create(assigner.id, "Task file uploaded", f"A file was added to {task.title}.", "document", link, to_account=True)
+    db.commit()
+    db.refresh(doc)
+    return {"id": doc.id, "original_name": doc.original_name, "kind": doc.kind, "download_path": f"/api/media/tasks/{doc.stored_name}"}
 
 
 @router.post("/tasks", response_model=TaskOut)

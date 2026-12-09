@@ -51,6 +51,23 @@ def _require_employee_record(user: User, db: Session) -> Employee:
     return employee
 
 
+def _checkout_block(attendance_svc, employee_id: int, today: date):
+    previous = attendance_svc.previous_open_checkout(employee_id, today)
+    if not previous:
+        return None
+    return {
+        "code": "CHECKOUT_MISSING_PREVIOUS_DAY",
+        "work_date": previous.work_date.isoformat(),
+        "message": f"Check-in is paused because {previous.work_date.isoformat()} has no check-out. An admin can record it on Attendance.",
+    }
+
+
+def _presence_snapshot(db: Session, employee: Employee, user: User):
+    from app.services.presence import PresenceService
+
+    return PresenceService(db).snapshot(employee, user=user)
+
+
 @router.get("/dashboard")
 def employee_dashboard(user: User = Depends(require_employee), db: Session = Depends(get_db)):
     employee = _require_employee_record(user, db)
@@ -66,7 +83,7 @@ def employee_dashboard(user: User = Depends(require_employee), db: Session = Dep
     task_summary = task_svc.task_summary(employee.id)
     tasks_today = task_svc.list_tasks_due_today(employee.id)
     notifications = NotificationService(db).list_for_user(user.id, unread_only=True, limit=5, days=3)
-    return {
+    payload = {
         "date": today.isoformat(),
         "employee": {"id": employee.id, "name": employee.name, "job_title": employee.job_title},
         "attendance": AttendanceRecordOut.model_validate(record) if record else None,
@@ -76,12 +93,16 @@ def employee_dashboard(user: User = Depends(require_employee), db: Session = Dep
         "hours_label": described["hours_label"],
         "schedule_state": gate,
         "is_checked_in": bool(record and record.check_in_at and not record.check_out_at),
+        "checkout_block": _checkout_block(attendance_svc, employee.id, today),
+        "presence": _presence_snapshot(db, employee, user),
         "tasks": task_summary,
         "tasks_today": [TaskOut.model_validate(task) for task in tasks_today],
         "schedule_submitted": len(schedules) > 0,
         "notifications": [NotificationOut.model_validate(n) for n in notifications],
         "weekly_tasks_completed": task_summary["completed"],
     }
+    db.commit()
+    return payload
 
 
 @router.get("/profile", response_model=EmployeeOut)
@@ -401,9 +422,14 @@ async def upload_task_document(
         raise HTTPException(status_code=403, detail="Only the assigned employee can upload documents")
     from app.models.task_document import TaskDocument
     from app.services.notifications import NotificationService
-    from app.services.task_files import read_task_upload
+    from app.services.task_files import document_limits, limit_instruction_uploads, read_submission_upload
 
-    saved = await read_task_upload(task.id, file)
+    _byte_limit, max_files = document_limits(db)
+    existing = db.query(TaskDocument).filter(TaskDocument.task_id == task.id, TaskDocument.kind == "submission").count()
+    if existing >= max_files:
+        raise HTTPException(status_code=400, detail=f"A task can have up to {max_files} employee files")
+    limit_instruction_uploads(user.id)
+    saved = await read_submission_upload(task.id, file, db)
     doc = TaskDocument(
         task_id=task.id,
         uploaded_by_user_id=user.id,
@@ -420,13 +446,23 @@ async def upload_task_document(
     from app.services.activity_log import ActivityLogService
 
     ActivityLogService(db).document_uploaded(user, task, doc)
-    expires_label = saved["expires_at"].strftime("%d %b %Y, %H:%M UTC")
     NotificationService(db).notify_admins(
         "Task file uploaded",
-        f"{employee.name} uploaded {saved['original_name']} for {task.title}. Download it from Tasks. This file will be deleted on {expires_label}.",
+        f"{employee.name} uploaded {saved['original_name']} for {task.title}.",
         "document",
         "/admin/tasks",
     )
+    if task.assigned_by_id:
+        assigner = db.get(User, task.assigned_by_id)
+        if assigner and assigner.is_active and assigner.role != "admin":
+            NotificationService(db).create(
+                assigner.id,
+                "Task file uploaded",
+                f"{employee.name} uploaded {saved['original_name']} for {task.title}.",
+                "document",
+                "/employee/team",
+                to_account=True,
+            )
     db.commit()
     db.refresh(doc)
     return _document_payload(doc, task, employee.name)
@@ -442,7 +478,7 @@ def review_documents(user: User = Depends(require_employee), db: Session = Depen
     rows = (
         db.query(TaskDocument, Task, Employee)
         .join(Task, Task.id == TaskDocument.task_id)
-        .join(Employee, Employee.id == Task.employee_id)
+        .join(Employee, Employee.id == Task.assigned_employee_id)
         .order_by(TaskDocument.id.desc())
         .limit(200)
         .all()
