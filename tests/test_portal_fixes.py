@@ -262,6 +262,103 @@ class PortalFixTests(unittest.TestCase):
         self.assertIn("No tasks in this week", _pdf_text(content))
 
 
+    def test_admin_recorded_checkout_unblocks_check_in(self):
+        from datetime import datetime, timezone
+
+        day = today_pkt() - timedelta(days=1)
+        db = SessionLocal()
+        try:
+            record = __import__("app.models.attendance_record", fromlist=["AttendanceRecord"]).AttendanceRecord(
+                employee_id=self.people["worker"]["employee_id"],
+                work_date=day,
+                check_in_at=datetime(day.year, day.month, day.day, 4, 5, tzinfo=timezone.utc),
+                status="incomplete",
+                scheduled_start_time="09:00",
+                scheduled_end_time="17:00",
+            )
+            db.add(record)
+            db.commit()
+            record_id = record.id
+        finally:
+            db.close()
+        blocked = self.client.post("/api/employee/attendance/check-in", headers=_headers(self.people["worker"]))
+        self.assertEqual(blocked.status_code, 403)
+        self.assertIn(day.isoformat(), blocked.json()["detail"]["message"])
+        saved = self.client.put(
+            f"/api/hrm/attendance/{record_id}/correct",
+            headers=_headers(self.people["admin"]),
+            json={
+                "check_out_at": f"{day.isoformat()}T17:00:00+05:00",
+                "status": "on_time",
+                "reason": "Recorded the missing check-out",
+            },
+        )
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertTrue(saved.json()["check_out_at"])
+        self.assertNotEqual(saved.json()["status"], "incomplete")
+        again = self.client.post("/api/employee/attendance/check-in", headers=_headers(self.people["worker"]))
+        detail = again.json().get("detail") if again.headers.get("content-type", "").startswith("application/json") else {}
+        message = detail.get("message", "") if isinstance(detail, dict) else str(detail)
+        self.assertNotIn(day.isoformat(), message)
+
+    def test_employee_can_attach_a_document_when_creating_a_task(self):
+        created = self.client.post(
+            "/api/employee/tasks/with-documents",
+            headers=_headers(self.people["worker"]),
+            data={"title": "Notes with a file", "priority": "medium"},
+            files=[("files", ("notes.pdf", _pdf(), "application/pdf"))],
+        )
+        self.assertEqual(created.status_code, 200, created.text)
+        task_id = created.json()["id"]
+        listed = self.client.get(f"/api/employee/tasks/{task_id}/documents", headers=_headers(self.people["worker"]))
+        self.assertEqual(listed.status_code, 200, listed.text)
+        self.assertEqual(len(listed.json()), 1)
+        self.assertEqual(listed.json()[0]["kind"], "submission")
+        self.assertEqual(listed.json()[0]["original_name"], "notes.pdf")
+
+    def test_profile_photo_is_stored_and_printed(self):
+        from PIL import Image
+        from PIL.ExifTags import Base
+
+        from app.services.profile_photo import normalize_portrait
+
+        sideways = Image.new("RGB", (80, 20), (20, 90, 180))
+        exif = sideways.getexif()
+        exif[Base.Orientation] = 6
+        raw = io.BytesIO()
+        sideways.save(raw, format="JPEG", exif=exif)
+        upright = Image.open(io.BytesIO(normalize_portrait(raw.getvalue())))
+        self.assertGreater(upright.height, upright.width)
+        uploaded = self.client.post(
+            "/api/employee/profile/photo",
+            headers=_headers(self.people["worker"]),
+            files={"file": ("face.jpg", raw.getvalue(), "image/jpeg")},
+        )
+        self.assertEqual(uploaded.status_code, 200, uploaded.text)
+        url = uploaded.json()["profile_photo_url"]
+        fetched = self.client.get(url, headers=_headers(self.people["worker"]))
+        self.assertEqual(fetched.status_code, 200, fetched.text)
+        self.assertEqual(fetched.headers["content-type"], "image/jpeg")
+        self.assertTrue(fetched.content.startswith(b"\xff\xd8"))
+        hidden = self.client.get(url, headers=_headers(self.people["other"]))
+        self.assertEqual(hidden.status_code, 404)
+        pack = {
+            "employee_name": "Bea Worker",
+            "job_title": "Employee",
+            "team": "—",
+            "week_start": self.week,
+            "week_end": self.week,
+            "days": [{"date": self.week, "shift": "—", "check_in": "—", "check_out": "—", "worked_minutes": 0, "break_minutes": 0, "idle_minutes": 0, "status": "no_schedule", "minutes_late": 0, "minutes_short": 0}],
+            "summary": {"present": 0, "late": 0, "absent": 0, "on_leave": 0, "early": 0, "worked_minutes": 0, "idle_minutes": 0, "break_minutes": 0, "punctuality": None},
+            "tasks": {"assigned": 0, "completed": 0, "on_time": 0, "overdue": 0, "reviews": []},
+            "projects": [],
+        }
+        plain = render_pdf(pack)
+        with_photo = render_pdf({**pack, "photo": fetched.content})
+        self.assertGreater(len(with_photo), len(plain))
+        self.assertIn("Bea Worker", _pdf_text(with_photo))
+
+
 def _pdf_text(content: bytes) -> str:
     from pypdf import PdfReader
 

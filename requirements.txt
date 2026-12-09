@@ -17,3 +17,4 @@ psycopg2-binary>=2.9.9
 pywebpush>=2.0.0
 reportlab>=4.2
 pypdf>=5.0.0
+pillow>=10.4.0

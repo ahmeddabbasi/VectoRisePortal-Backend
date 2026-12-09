@@ -391,22 +391,67 @@ class AttendanceService:
             "status": record.status,
         }
         if check_in_at:
-            record.check_in_at = check_in_at
+            record.check_in_at = as_utc(check_in_at)
         if check_out_at:
-            record.check_out_at = check_out_at
-        if status:
+            record.check_out_at = as_utc(check_out_at)
+        if record.check_in_at and record.check_out_at and as_utc(record.check_out_at) <= as_utc(record.check_in_at):
+            raise HTTPException(status_code=422, detail="Check-out must be after check-in")
+        if record.check_in_at and record.check_out_at:
+            record.total_minutes = int((as_utc(record.check_out_at) - as_utc(record.check_in_at)).total_seconds() // 60)
+            derived = self._status_after_checkout(record)
+            record.status = derived if not status or status == AttendanceStatus.INCOMPLETE else status
+            self._close_recorded_day(record)
+        elif status:
             record.status = status
         record.is_corrected = True
         record.corrected_by = admin.id
         record.correction_reason = reason
-        if record.check_in_at and record.check_out_at:
-            record.total_minutes = int((as_utc(record.check_out_at) - as_utc(record.check_in_at)).total_seconds() // 60)
         self.audit.log("attendance_corrected", admin, "attendance_record", record.id, previous, {
             "check_in_at": record.check_in_at.isoformat() if record.check_in_at else None,
             "check_out_at": record.check_out_at.isoformat() if record.check_out_at else None,
             "status": record.status,
         }, reason)
         return record
+
+    def _status_after_checkout(self, record: AttendanceRecord) -> str:
+        end_clock = (record.scheduled_end_time or self.settings.get("default_end_time", "17:00"))[:5]
+        end = datetime.combine(record.work_date, self._parse_time(end_clock))
+        left = pkt_wall(record.check_out_at)
+        grace = record.grace_minutes if record.grace_minutes is not None else self.settings.get_int("check_out_grace_minutes", 15)
+        record.minutes_short = None
+        record.overtime_minutes = None
+        if left < end - timedelta(minutes=grace):
+            record.minutes_short = int((end - left).total_seconds() // 60)
+            record.check_out_status = AttendanceStatus.EARLY
+        else:
+            record.check_out_status = AttendanceStatus.ON_TIME
+            if left > end:
+                record.overtime_minutes = int((left - end).total_seconds() // 60)
+        if record.check_in_status == AttendanceStatus.LATE or (record.minutes_late or 0) > 0:
+            return AttendanceStatus.LATE
+        if record.minutes_short:
+            return AttendanceStatus.EARLY
+        return AttendanceStatus.ON_TIME
+
+    def _close_recorded_day(self, record: AttendanceRecord) -> None:
+        when = as_utc(record.check_out_at)
+        open_session = (
+            self.db.query(TimeSession)
+            .filter(
+                TimeSession.employee_id == record.employee_id,
+                TimeSession.attendance_record_id == record.id,
+                TimeSession.ended_at.is_(None),
+            )
+            .first()
+        )
+        if open_session and open_session.started_at:
+            open_session.ended_at = when
+            open_session.duration_minutes = max(0, int((when - as_utc(open_session.started_at)).total_seconds() // 60))
+        employee = self.db.get(Employee, record.employee_id)
+        if employee:
+            from app.services.presence import PresenceService
+
+            PresenceService(self.db).on_check_out(employee, record, when)
 
     def list_records(self, employee_id: int | None = None, start: date | None = None, end: date | None = None):
         q = self.db.query(AttendanceRecord)

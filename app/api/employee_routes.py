@@ -1,14 +1,10 @@
 from datetime import date, timedelta
 
-import uuid
-
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
-from app.config import settings
-
 from app.core.deps import require_employee
-from app.core.text_guard import image_extension
 from app.core.violations import raise_violation
 from app.database import get_db
 from app.models.employee import Employee
@@ -85,7 +81,12 @@ def employee_dashboard(user: User = Depends(require_employee), db: Session = Dep
     notifications = NotificationService(db).list_for_user(user.id, unread_only=True, limit=5, days=3)
     payload = {
         "date": today.isoformat(),
-        "employee": {"id": employee.id, "name": employee.name, "job_title": employee.job_title},
+        "employee": {
+            "id": employee.id,
+            "name": employee.name,
+            "job_title": employee.job_title,
+            "profile_photo_url": employee.profile_photo_url,
+        },
         "attendance": AttendanceRecordOut.model_validate(record) if record else None,
         "attendance_text": described["headline"] if record and record.check_in_at else gate["message"],
         "attendance_detail": described["detail"],
@@ -233,6 +234,72 @@ def create_my_task(payload: EmployeeTaskCreate, user: User = Depends(require_emp
     return TaskOut.model_validate(task)
 
 
+@router.post("/tasks/with-documents", response_model=TaskOut)
+async def create_my_task_with_documents(
+    title: str = Form(...),
+    description: str | None = Form(None),
+    priority: str = Form("medium"),
+    task_type: str | None = Form("general"),
+    due_date: str | None = Form(None),
+    notes: str | None = Form(None),
+    files: list[UploadFile] = File(...),
+    user: User = Depends(require_employee),
+    db: Session = Depends(get_db),
+):
+    from app.models.task_document import TaskDocument
+    from app.services.activity_log import ActivityLogService
+    from app.services.task_files import document_limits, limit_instruction_uploads, read_submission_upload
+
+    employee = _require_employee_record(user, db)
+    parsed_due = None
+    if due_date:
+        try:
+            parsed_due = date.fromisoformat(due_date)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Choose a valid due date") from exc
+    try:
+        payload = EmployeeTaskCreate(
+            title=title,
+            description=description or None,
+            priority=priority or "medium",
+            due_date=parsed_due,
+            task_type=task_type or "general",
+            notes=notes or None,
+        )
+    except ValidationError as exc:
+        message = exc.errors()[0].get("msg", "Check the task details")
+        raise HTTPException(status_code=422, detail=str(message)) from exc
+    _byte_limit, max_files = document_limits(db)
+    uploads = [item for item in files if item.filename]
+    if not uploads or len(uploads) > max_files:
+        raise HTTPException(status_code=400, detail=f"Attach between 1 and {max_files} files")
+    limit_instruction_uploads(user.id)
+    prepared = []
+    for upload in uploads:
+        prepared.append(await read_submission_upload(0, upload, db))
+    try:
+        task = TaskService(db).create_employee_task(employee.id, user, payload.model_dump())
+        rows = []
+        for item in prepared:
+            item["stored_name"] = f"{task.id}_{item['stored_name'].split('_', 1)[-1]}"
+            row = TaskDocument(task_id=task.id, uploaded_by_user_id=user.id, **item)
+            db.add(row)
+            rows.append(row)
+        db.flush()
+        log = ActivityLogService(db)
+        for row in rows:
+            log.document_uploaded(user, task, row)
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="The task and its documents were not saved")
+    db.refresh(task)
+    return TaskOut.model_validate(task)
+
+
 @router.put("/tasks/{task_id}")
 def update_my_task(task_id: int, payload: TaskUpdate, user: User = Depends(require_employee), db: Session = Depends(get_db)):
     employee = _require_employee_record(user, db)
@@ -281,19 +348,12 @@ async def upload_profile_photo(
 ):
     employee = _require_employee_record(user, db)
     content = await file.read()
-    max_bytes = settings.max_upload_mb * 1024 * 1024
-    if len(content) > max_bytes:
-        raise HTTPException(status_code=400, detail=f"File exceeds {settings.max_upload_mb}MB limit")
-    ext = image_extension(content)
-    if not ext:
-        raise HTTPException(status_code=400, detail="Only JPG, PNG, GIF, and WebP images are allowed")
-    filename = f"{employee.id}_{uuid.uuid4().hex}{ext}"
-    dest = settings.upload_path / "profile" / filename
-    dest.write_bytes(content)
-    employee.profile_photo_url = f"/api/media/profile/{filename}"
+    from app.services.profile_photo import save_portrait
+
+    url = save_portrait(employee, content)
     AuditService(db).log("profile_photo_uploaded", user, "employee", employee.id)
     db.commit()
-    return {"profile_photo_url": employee.profile_photo_url}
+    return {"profile_photo_url": url}
 
 
 @router.get("/exceptions", response_model=list[ExceptionOut])

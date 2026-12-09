@@ -52,6 +52,11 @@ class WeeklyReportService:
         pack["score"] = stored_report_score(self.db, employee, start, end)
         pack["provisional"] = not week_closed(start, now)
         pack["generated_at"] = format_pkt(now)
+        from app.services.profile_photo import portrait_bytes
+
+        photo = portrait_bytes(self.db, employee.id)
+        if photo:
+            pack["photo"] = photo
         filename = f"{_NAME.sub('_', employee.name).strip('_') or 'Employee'}_Week_{start.isoformat()}.pdf"
         content = render_pdf(pack)
         keep_until = datetime.combine(start + timedelta(days=3650), time(0, 0), tzinfo=PKT)

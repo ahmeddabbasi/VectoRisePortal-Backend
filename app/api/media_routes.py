@@ -9,6 +9,7 @@ from app.config import settings
 from app.core.deps import get_current_user
 from app.core.text_guard import PROFILE_FILE
 from app.database import get_db
+from app.models.employee import Employee
 from app.models.enums import UserRole
 from app.models.task import Task
 from app.models.task_document import TaskDocument
@@ -36,13 +37,27 @@ _SAFE_NAME = re.compile(r"[^A-Za-z0-9._ -]+")
 
 
 @router.get("/profile/{filename}")
-def profile_photo(filename: str, user: User = Depends(get_current_user)):
+def profile_photo(filename: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     if not PROFILE_FILE.match(filename):
         raise HTTPException(status_code=404, detail="Not found")
 
     owner_id = int(filename.split("_", 1)[0])
     if user.role != UserRole.ADMIN and user.employee_id != owner_id:
         raise HTTPException(status_code=404, detail="Not found")
+
+    owner = (
+        db.query(Employee)
+        .options(undefer(Employee.profile_photo))
+        .filter(Employee.id == owner_id)
+        .first()
+    )
+    stored_name = (owner.profile_photo_url or "").rsplit("/", 1)[-1] if owner else ""
+    if owner and owner.profile_photo and stored_name == filename:
+        return Response(
+            content=bytes(owner.profile_photo),
+            media_type=owner.profile_photo_type or "image/jpeg",
+            headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+        )
 
     root = (settings.upload_path / "profile").resolve()
     path = (root / filename).resolve()

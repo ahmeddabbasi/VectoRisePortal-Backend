@@ -1,6 +1,6 @@
 from datetime import date, datetime
 
-from sqlalchemy import Date, DateTime, ForeignKey, Integer, String
+from sqlalchemy import Date, DateTime, ForeignKey, Integer, LargeBinary, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -22,6 +22,8 @@ class Employee(Base):
     status: Mapped[str] = mapped_column(String(20), default="active", index=True)
     joining_date: Mapped[date | None] = mapped_column(Date)
     profile_photo_url: Mapped[str | None] = mapped_column(String(500))
+    profile_photo: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
+    profile_photo_type: Mapped[str | None] = mapped_column(String(40))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
     department: Mapped["Department | None"] = relationship(back_populates="employees")

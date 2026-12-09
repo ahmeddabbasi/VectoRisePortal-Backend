@@ -119,6 +119,8 @@ def _story(pack: dict, width: float) -> list:
     story: list = []
 
     info_width = width - 176
+    photo = pack.get("photo") if isinstance(pack.get("photo"), (bytes, bytearray)) else None
+    text_width = info_width - (16 * mm) if photo else info_width
     identity = [
         Paragraph(escape(clean(pack.get("employee_name"), 90)), styles["name"]),
         Spacer(1, 4),
@@ -134,8 +136,21 @@ def _story(pack: dict, width: float) -> list:
             styles["body"],
         ),
         Spacer(1, 6),
-        _change_row(score, styles, info_width),
+        _change_row(score, styles, text_width),
     ]
+    if photo:
+        identity = Table(
+            [[Portrait(bytes(photo)), identity]],
+            colWidths=[16 * mm, max(40, info_width - 16 * mm)],
+        )
+        identity.setStyle(TableStyle([
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 0),
+            ("RIGHTPADDING", (0, 0), (0, 0), 6),
+            ("RIGHTPADDING", (1, 0), (1, 0), 0),
+            ("TOPPADDING", (0, 0), (-1, -1), 0),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+        ]))
     hero = Table([[ScoreRing(score.get("final_score") if score.get("stored") else None), identity]], colWidths=[148, width - 148])
     hero.setStyle(_card_style())
     story.append(hero)
@@ -567,6 +582,31 @@ class ScoreRing(Flowable):
         _draw_mark(canvas_, start, 6, kind, color, 7)
         canvas_.setFillColor(NAVY)
         canvas_.drawString(start + 11, 7, label)
+
+
+class Portrait(Flowable):
+    def __init__(self, data: bytes):
+        super().__init__()
+        self.data = data
+        self.size = 14 * mm
+        self.width = self.size
+        self.height = self.size
+
+    def draw(self):
+        try:
+            image = ImageReader(io.BytesIO(self.data))
+        except Exception:
+            return
+        canvas_ = self.canv
+        canvas_.saveState()
+        path = canvas_.beginPath()
+        path.circle(self.size / 2, self.size / 2, self.size / 2)
+        canvas_.clipPath(path, stroke=0, fill=0)
+        canvas_.drawImage(image, 0, 0, self.size, self.size, preserveAspectRatio=True, anchor="c", mask="auto")
+        canvas_.restoreState()
+        canvas_.setStrokeColor(BORDER)
+        canvas_.setLineWidth(0.6)
+        canvas_.circle(self.size / 2, self.size / 2, self.size / 2, stroke=1, fill=0)
 
 
 class Arrow(Flowable):

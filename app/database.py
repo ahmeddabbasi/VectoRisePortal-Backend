@@ -203,6 +203,11 @@ def migrate_schema():
         _add_column_if_missing("attendance_records", "unscheduled_day BOOLEAN NOT NULL DEFAULT FALSE")
         _add_column_if_missing("attendance_records", "pre_schedule BOOLEAN")
     _add_column_if_missing("employees", "notification_email VARCHAR(255)")
+    if _db_url.startswith("sqlite"):
+        _add_column_if_missing("employees", "profile_photo BLOB")
+    else:
+        _add_column_if_missing("employees", "profile_photo BYTEA")
+    _add_column_if_missing("employees", "profile_photo_type VARCHAR(40)")
     _add_column_if_missing("push_subscriptions", "device_label VARCHAR(80)")
     _add_column_if_missing("push_subscriptions", "platform VARCHAR(40)")
     _add_column_if_missing("users", "presence_ack_at TIMESTAMP")
