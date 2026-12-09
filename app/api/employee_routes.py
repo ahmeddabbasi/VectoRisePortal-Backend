@@ -30,7 +30,7 @@ from app.services.attendance import AttendanceService
 from app.services.audit import AuditService
 from app.services.exceptions import ExceptionService
 from app.services.notifications import NotificationService
-from app.services.performance import PerformanceService
+from app.services.performance import PerformanceService, presented_breakdown, scored_total
 from app.services.schedule import ScheduleService
 from app.services.tasks import TaskService
 from app.core.time import today_pkt
@@ -418,7 +418,7 @@ def my_performance(user: User = Depends(require_employee), db: Session = Depends
     return {
         **metrics,
         "score_history": [
-            {"period_end": str(s.period_end), "total_score": s.total_score, "breakdown": s.breakdown}
+            {"period_end": str(s.period_end), "total_score": scored_total(s), "breakdown": presented_breakdown(s)}
             for s in scores
         ],
         "evaluations": [

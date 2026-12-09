@@ -29,7 +29,7 @@ from reportlab.platypus import (
 
 from app.core.time import format_duration, format_pkt, now_utc
 
-REPORT_MARK = b"VRReport 3"
+REPORT_MARK = b"VRReport 4"
 TASK_CAP = 12
 PROJECT_CAP = 8
 
@@ -104,7 +104,7 @@ def build_weekly_pdf(pack: dict) -> bytes:
         bottomMargin=BOTTOM,
         title="Weekly Performance Report",
         author="VectoRise LLC",
-        subject="VRReport 3",
+        subject="VRReport 4",
     )
     doc.build(_story(pack, doc.width), canvasmaker=lambda filename, **kwargs: _ReportCanvas(filename, meta=meta, **kwargs))
     return buffer.getvalue()
@@ -469,8 +469,8 @@ class _ReportCanvas(canvas.Canvas):
         super().__init__(*args, **kwargs)
         self.setTitle("Weekly Performance Report")
         self.setAuthor("VectoRise LLC")
-        self.setSubject("VRReport 3")
-        self.setCreator("VRReport 3")
+        self.setSubject("VRReport 4")
+        self.setCreator("VRReport 4")
 
     def showPage(self):
         self._saved_page_states.append(dict(self.__dict__))
@@ -519,7 +519,7 @@ class _ReportCanvas(canvas.Canvas):
         self.drawRightString(PAGE_W - 12 * mm, 5 * mm, f"Page {self.getPageNumber()} of {count}")
         self.setFillColor(HexColor("#E7EEF5"))
         self.setFont("Helvetica", 1)
-        self.drawString(2, 2, "VRReport 3")
+        self.drawString(2, 2, "VRReport 4")
         self.restoreState()
 
 

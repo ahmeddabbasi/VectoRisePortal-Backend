@@ -71,9 +71,11 @@ class PerformanceService:
             .all()
         )
         submitted_weeks = len({s.week_start for s in schedules if s.status in {"submitted", "locked"}})
+        if submitted_weeks == 0:
+            return 100.0, {"submitted_weeks": 0, "expected_weeks": 0, "unrecorded": True}
         expected_weeks = max(1, (end - start).days // 7 + 1)
         score = min(100, (submitted_weeks / expected_weeks) * 100)
-        return round(score, 2), {"submitted_weeks": submitted_weeks, "expected_weeks": expected_weeks}
+        return round(score, 2), {"submitted_weeks": submitted_weeks, "expected_weeks": expected_weeks, "unrecorded": False}
 
     def _evaluation_score(self, employee_id: int, start: date, end: date) -> tuple[float, dict]:
         evals = (
@@ -86,9 +88,9 @@ class PerformanceService:
             .all()
         )
         if not evals:
-            return 0.0, {"count": 0}
+            return 100.0, {"count": 0, "unrecorded": True}
         avg = sum(e.score for e in evals) / len(evals)
-        return round(avg, 2), {"count": len(evals), "average": round(avg, 2)}
+        return round(avg, 2), {"count": len(evals), "average": round(avg, 2), "unrecorded": False}
 
     def calculate_score(self, employee_id: int, period_start: date, period_end: date, period_type: str = "weekly") -> PerformanceScore:
         w_att = self.settings.get_int("weight_attendance", 25)
@@ -178,6 +180,62 @@ class PerformanceService:
         }
 
 
+def _unrecorded_credit(breakdown: dict) -> tuple[float, dict]:
+    """Give schedule and evaluation their full score when nothing was recorded."""
+    scores = {key: dict(value) for key, value in (breakdown.get("scores") or {}).items()}
+    weights = breakdown.get("weights") or {}
+    credit = 0.0
+    for key, default_weight in (("schedule", 15), ("evaluation", 10)):
+        item = scores.get(key)
+        if not item or item.get("score") is None:
+            continue
+        detail = dict(item.get("detail") or {})
+        number = float(item["score"])
+        if key == "schedule":
+            unrecorded = int(detail.get("submitted_weeks") or 0) == 0 if "submitted_weeks" in detail else number == 0
+        else:
+            unrecorded = int(detail.get("count") or 0) == 0 if "count" in detail else number == 0 and "average" not in detail
+        if not unrecorded:
+            continue
+        detail["unrecorded"] = True
+        if number < 100:
+            credit += (100.0 - number) * float(weights.get(key, default_weight)) / 100
+        item["score"] = 100.0
+        item["detail"] = detail
+        scores[key] = item
+    return round(credit, 2), scores
+
+
+def scored_total(score: PerformanceScore) -> float:
+    breakdown = _load_breakdown(score)
+    credit, _ = _unrecorded_credit(breakdown)
+    return round(float(score.total_score or 0) + credit, 2)
+
+
+def presented_breakdown(score: PerformanceScore) -> str | None:
+    if not score.breakdown:
+        return None
+    breakdown = _load_breakdown(score)
+    if not breakdown and score.breakdown:
+        return score.breakdown
+    credit, scores = _unrecorded_credit(breakdown)
+    breakdown = dict(breakdown)
+    breakdown["scores"] = scores
+    if breakdown.get("total") is not None:
+        breakdown["total"] = round(float(breakdown["total"]) + credit, 2)
+    return json.dumps(breakdown)
+
+
+def _load_breakdown(score: PerformanceScore) -> dict:
+    if not score.breakdown:
+        return {}
+    try:
+        loaded = json.loads(score.breakdown)
+    except json.JSONDecodeError:
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
 def final_of(total: float | None, penalties: float | None) -> float:
     """Same clamp the scores page uses: auto score minus stored penalties, kept between 0 and 100."""
     return round(min(100.0, max(0.0, float(total or 0) - float(penalties or 0))), 2)
@@ -208,15 +266,16 @@ def score_view(score: PerformanceScore | None, employee: Employee, previous: flo
             "calculated_at": None,
             "components": [],
         }
-    auto = round(float(score.total_score or 0), 2)
-    deductions = round(float(score.penalties_applied or 0), 2)
-    final = final_of(auto, deductions)
     breakdown = {}
     if score.breakdown:
         try:
             breakdown = json.loads(score.breakdown)
         except json.JSONDecodeError:
             breakdown = {}
+    credit, adjusted = _unrecorded_credit(breakdown)
+    auto = round(float(score.total_score or 0) + credit, 2)
+    deductions = round(float(score.penalties_applied or 0), 2)
+    final = final_of(auto, deductions)
     components = []
     for key, label in (
         ("attendance", "Attendance"),
@@ -225,9 +284,9 @@ def score_view(score: PerformanceScore | None, employee: Employee, previous: flo
         ("schedule", "Schedule submission"),
         ("evaluation", "Evaluation"),
     ):
-        item = (breakdown.get("scores") or {}).get(key) or {}
+        item = adjusted.get(key) or {}
         components.append({"key": key, "label": label, "score": item.get("score"), "detail": item.get("detail") or {}})
-    task_detail = ((breakdown.get("scores") or {}).get("task_completion") or {}).get("detail") or {}
+    task_detail = (adjusted.get("task_completion") or {}).get("detail") or {}
     assigned = int(task_detail.get("assigned") or 0)
     completed = int(task_detail.get("completed") or 0)
     trend = None if previous is None else round(final - previous, 2)
@@ -262,7 +321,7 @@ def stored_report_score(db: Session, employee: Employee, period_start: date, per
     if current is not None and current.period_end != period_end:
         current = None
     previous_week = by_start.get(period_start - timedelta(days=7))
-    previous = final_of(previous_week.total_score, previous_week.penalties_applied) if previous_week and previous_week.period_end == period_start - timedelta(days=1) else None
+    previous = final_of(scored_total(previous_week), previous_week.penalties_applied) if previous_week and previous_week.period_end == period_start - timedelta(days=1) else None
     view = score_view(current, employee, previous, period_start, period_end)
     weights = view.get("weights") or {}
     for component in view["components"]:
@@ -274,7 +333,7 @@ def stored_report_score(db: Session, employee: Employee, period_start: date, per
         found = by_start.get(start)
         score = None
         if found is not None and found.period_end == start + timedelta(days=6):
-            score = final_of(found.total_score, found.penalties_applied)
+            score = final_of(scored_total(found), found.penalties_applied)
         view["weeks"].append({"week_start": start.isoformat(), "final_score": score})
     view["team_average"] = _team_average(db, employee, period_start, period_end)
     return view
@@ -306,7 +365,7 @@ def _team_average(db: Session, employee: Employee, period_start: date, period_en
     )
     seen: dict[int, float] = {}
     for row in rows:
-        seen.setdefault(row.employee_id, final_of(row.total_score, row.penalties_applied))
+        seen.setdefault(row.employee_id, final_of(scored_total(row), row.penalties_applied))
     if not seen:
         return None
     return round(sum(seen.values()) / len(seen), 2)

@@ -29,7 +29,7 @@ from app.services.attendance import AttendanceService
 from app.services.audit import AuditService
 from app.services.employee_admin import delete_employee as remove_employee
 from app.services.auth import hash_password
-from app.services.performance import PerformanceService, final_of, score_view
+from app.services.performance import PerformanceService, final_of, score_view, scored_total
 from app.services.settings_service import DEFAULT_SETTINGS, SettingsService
 from app.services.tasks import TaskService
 from app.core.time import today_pkt
@@ -327,7 +327,7 @@ def _score_table(db: Session, period_start: date, period_end: date, employee_id:
     previous = {}
     for row in older:
         if row.employee_id not in previous:
-            previous[row.employee_id] = final_of(row.total_score, row.penalties_applied)
+            previous[row.employee_id] = final_of(scored_total(row), row.penalties_applied)
     return [score_view(current.get(person.id), person, previous.get(person.id), period_start, period_end) for person in employees]
 
 

@@ -133,6 +133,75 @@ class PortalFixTests(unittest.TestCase):
         )
         self.assertEqual(len(db_rows(worker_id)), 1)
 
+    def test_unrecorded_schedule_and_evaluation_keep_full_score(self):
+        worker_id = self.people["worker"]["employee_id"]
+        start, end = "2024-01-01", "2024-01-07"
+        calculated = self.client.post(
+            "/api/admin/performance/calculate",
+            headers=_headers(self.people["admin"]),
+            json={"period_start": start, "period_end": end, "employee_ids": [worker_id]},
+        )
+        self.assertEqual(calculated.status_code, 200, calculated.text)
+        row = next(item for item in calculated.json()["scores"] if item["employee_id"] == worker_id)
+        scores = {item["key"]: item["score"] for item in row["components"]}
+        self.assertEqual(scores["schedule"], 100)
+        self.assertEqual(scores["evaluation"], 100)
+        reviewed = self.client.post(
+            "/api/admin/evaluations",
+            headers=_headers(self.people["admin"]),
+            json={"employee_id": worker_id, "period_start": start, "period_end": end, "score": 40, "comments": "Recorded review"},
+        )
+        self.assertEqual(reviewed.status_code, 200, reviewed.text)
+        again = self.client.post(
+            "/api/admin/performance/calculate",
+            headers=_headers(self.people["admin"]),
+            json={"period_start": start, "period_end": end, "employee_ids": [worker_id]},
+        )
+        self.assertEqual(again.status_code, 200, again.text)
+        updated = next(item for item in again.json()["scores"] if item["employee_id"] == worker_id)
+        updated_scores = {item["key"]: item["score"] for item in updated["components"]}
+        self.assertEqual(updated_scores["schedule"], 100)
+        self.assertEqual(updated_scores["evaluation"], 40)
+        from datetime import date
+
+        db = SessionLocal()
+        try:
+            db.add(PerformanceScore(
+                employee_id=worker_id,
+                period_start=date.fromisoformat("2024-03-04"),
+                period_end=date.fromisoformat("2024-03-10"),
+                period_type="weekly",
+                total_score=40,
+                penalties_applied=0,
+                attendance_score=40,
+                task_completion_score=0,
+                deadline_score=0,
+                schedule_score=0,
+                evaluation_score=0,
+                breakdown=(
+                    '{"scores": {"attendance": {"detail": {"total_days": 1}, "score": 40}, '
+                    '"deadline": {"detail": {}, "score": 0}, "evaluation": {"detail": {"count": 0}, "score": 0}, '
+                    '"schedule": {"detail": {"expected_weeks": 1, "submitted_weeks": 0}, "score": 0}, '
+                    '"task_completion": {"detail": {"assigned": 0}, "score": 0}}, '
+                    '"weights": {"attendance": 25, "deadline": 20, "evaluation": 10, "schedule": 15, "task_completion": 30}}'
+                ),
+            ))
+            db.commit()
+        finally:
+            db.close()
+        stored = self.client.get(
+            f"/api/admin/performance/scores?employee_id={worker_id}&period_start=2024-03-04&period_end=2024-03-10",
+            headers=_headers(self.people["admin"]),
+        )
+        self.assertEqual(stored.status_code, 200, stored.text)
+        kept = next(item for item in stored.json() if item["employee_id"] == worker_id)
+        kept_scores = {item["key"]: item["score"] for item in kept["components"]}
+        self.assertEqual(kept_scores["schedule"], 100)
+        self.assertEqual(kept_scores["evaluation"], 100)
+        self.assertEqual(kept_scores["attendance"], 40)
+        self.assertEqual(kept["auto_score"], 65)
+        self.assertEqual(kept["final_score"], 65)
+
     def test_acknowledgement_persists_for_the_policy_version(self):
         before = self.client.get("/api/auth/me", headers=_headers(self.people["worker"]))
         self.assertEqual(before.status_code, 200, before.text)
