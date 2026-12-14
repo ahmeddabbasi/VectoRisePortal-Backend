@@ -49,6 +49,9 @@ class Settings(BaseSettings):
     brevo_sender_email: str = "management@vectorise.dev"
     brevo_sender_name: str = "VectoRise"
     portal_public_url: str = "https://portal.vectorise.dev"
+    keepalive_enabled: bool | None = None
+    keepalive_url: str = ""
+    keepalive_interval_minutes: int = 10
     daily_jobs_hour: int = 23
     daily_jobs_minute: int = 59
 
@@ -81,6 +84,12 @@ class Settings(BaseSettings):
     @property
     def upload_path(self) -> Path:
         return Path(self.upload_dir)
+
+    @property
+    def keepalive_on(self) -> bool:
+        if self.keepalive_enabled is not None:
+            return self.keepalive_enabled
+        return self.is_production
 
     @field_validator("google_spreadsheet_id", mode="before")
     @classmethod

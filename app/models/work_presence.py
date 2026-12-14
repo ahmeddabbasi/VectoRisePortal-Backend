@@ -19,6 +19,10 @@ class PresenceDay(Base):
     last_input_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_signal_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_source: Mapped[str | None] = mapped_column(String(20))
+    last_engagement_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_ping_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    return_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reminder_for: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class WorkSegment(Base):

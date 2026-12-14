@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -82,15 +83,24 @@ async def lifespan(app: FastAPI):
         finally:
             db.close()
         catch_up_daily_jobs()
+        from app.services.scheduler import _run_engagement
+
+        _run_engagement()
         from app.services.scheduler import run_project_reminders
 
         run_project_reminders()
 
     threading.Thread(target=_after_listen, name="startup-maintenance", daemon=True).start()
     start_scheduler()
+    from app.services.keepalive import keepalive_loop
+
+    ping_task = asyncio.create_task(keepalive_loop())
     logger.info("Startup ready in %.0f ms", (time.perf_counter() - started) * 1000)
-    yield
-    stop_scheduler()
+    try:
+        yield
+    finally:
+        ping_task.cancel()
+        stop_scheduler()
 
 
 app = FastAPI(

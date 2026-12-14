@@ -5,7 +5,7 @@ from datetime import date, datetime, time, timedelta
 from fastapi import HTTPException
 from sqlalchemy.orm import Session, joinedload
 
-from app.core.time import as_utc, format_clock, format_pkt, to_pkt, week_start_pkt
+from app.core.time import as_utc, format_clock, format_pkt, now_utc, to_pkt, week_start_pkt
 from app.models.attendance_record import AttendanceRecord
 from app.models.employee import Employee
 from app.models.project import Project, ProjectMember
@@ -41,12 +41,15 @@ def allowed_employee_ids(db: Session, user: User, employee_id: int | None, team:
 
 
 def _segment_minutes(db: Session, employee_id: int, work_date: date) -> dict[str, int]:
-    totals = {"work": 0, "idle": 0, "break": 0, "no_signal": 0}
+    totals = {"work": 0, "idle": 0, "break": 0, "legacy": 0}
     rows = db.query(WorkSegment).filter(WorkSegment.employee_id == employee_id, WorkSegment.work_date == work_date)
     for row in rows:
-        if row.kind not in totals or not row.ended_at:
-            continue
-        totals[row.kind] += max(0, int((as_utc(row.ended_at) - as_utc(row.started_at)).total_seconds() // 60))
+        end = as_utc(row.ended_at) if row.ended_at else now_utc()
+        minutes = max(0, int((end - as_utc(row.started_at)).total_seconds() // 60))
+        if row.kind in {"no_signal", "unverified"}:
+            totals["legacy"] += minutes
+        elif row.kind in totals:
+            totals[row.kind] += minutes
     return totals
 
 
@@ -72,6 +75,7 @@ def chart_series(db: Session, user: User, start: date, end: date, employee_id: i
             "scheduled_minutes": 0,
             "idle_minutes": 0,
             "break_minutes": 0,
+            "legacy_minutes": 0,
             "check_in_offsets": [],
         }
         cursor += timedelta(days=1)
@@ -96,6 +100,7 @@ def chart_series(db: Session, user: User, start: date, end: date, employee_id: i
         row["worked_minutes"] += segments["work"] or (record.total_minutes or 0)
         row["idle_minutes"] += segments["idle"]
         row["break_minutes"] += segments["break"]
+        row["legacy_minutes"] += segments["legacy"]
         row["scheduled_minutes"] += _minutes_between(record.scheduled_start_time, record.scheduled_end_time)
         if record.check_in_at and record.scheduled_start_time:
             scheduled = datetime.combine(record.work_date, _clock(record.scheduled_start_time))
@@ -167,7 +172,7 @@ def week_pack(db: Session, employee: Employee, week: date) -> dict:
         )
     }
     days = []
-    summary = {"present": 0, "late": 0, "absent": 0, "on_leave": 0, "early": 0, "worked_minutes": 0, "idle_minutes": 0, "break_minutes": 0}
+    summary = {"present": 0, "late": 0, "absent": 0, "on_leave": 0, "early": 0, "worked_minutes": 0, "idle_minutes": 0, "break_minutes": 0, "legacy_minutes": 0}
     for offset in range(7):
         day = start + timedelta(days=offset)
         record = records.get(day)
@@ -179,6 +184,7 @@ def week_pack(db: Session, employee: Employee, week: date) -> dict:
         summary["worked_minutes"] += worked
         summary["idle_minutes"] += segments["idle"]
         summary["break_minutes"] += segments["break"]
+        summary["legacy_minutes"] += segments["legacy"]
         days.append({
             "date": day.isoformat(),
             "shift": f"{record.scheduled_start_time}–{record.scheduled_end_time}" if record and record.scheduled_start_time and record.scheduled_end_time else "—",
@@ -187,6 +193,7 @@ def week_pack(db: Session, employee: Employee, week: date) -> dict:
             "worked_minutes": worked,
             "break_minutes": segments["break"],
             "idle_minutes": segments["idle"],
+            "legacy_minutes": segments["legacy"],
             "status": bucket,
             "minutes_late": record.minutes_late or 0 if record else 0,
             "minutes_short": record.minutes_short or 0 if record else 0,

@@ -2,7 +2,6 @@ import logging
 import os
 import uuid
 from datetime import datetime, timedelta
-from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +57,10 @@ async def read_task_upload(task_id: int, upload: UploadFile) -> dict:
     if not content or len(content) > _MAX_BYTES:
         raise HTTPException(status_code=400, detail="File must be between 1 byte and 8 MB")
     kind = _kind(content, upload.filename or "")
+    if kind in {"jpg", "jpeg", "png", "webp", "gif"}:
+        from app.core.uploads import clean_stored_image
+
+        content = clean_stored_image(content, kind)
     original = optional_text(upload.filename, max_length=180) or f"document.{kind}"
     return {
         "content": content,
@@ -106,16 +109,9 @@ def scan_upload(content: bytes, filename: str) -> None:
 
 
 def _safe_instruction_name(filename: str) -> tuple[str, str]:
-    name = filename or ""
-    if not name or name != name.strip() or "/" in name or "\\" in name or ".." in name or "\x00" in name:
-        raise HTTPException(status_code=400, detail=_FILE_HINT)
-    suffixes = [part.lower() for part in Path(name).suffixes]
-    if not suffixes or suffixes[-1] not in {".pdf", ".docx", ".doc", ".jpg", ".jpeg", ".png", ".webp"}:
-        raise HTTPException(status_code=400, detail=_FILE_HINT)
-    risky = {".pdf", ".doc", ".docx", ".exe", ".js", ".html", ".svg", ".php", ".bat", ".cmd"}
-    if any(part in risky for part in suffixes[:-1]):
-        raise HTTPException(status_code=400, detail="That file name is not allowed")
-    extension = suffixes[-1].lstrip(".")
+    from app.core.uploads import safe_upload_name
+
+    name, extension = safe_upload_name(filename, set(_INSTRUCTION_TYPES))
     cleaned = optional_text(name, max_length=180) or f"instructions.{extension}"
     return cleaned, extension
 
@@ -137,42 +133,9 @@ async def _read_capped(upload: UploadFile, limit: int) -> bytes:
 
 
 def _clean_image(content: bytes, extension: str) -> bytes:
-    from io import BytesIO
+    from app.core.uploads import clean_stored_image
 
-    from PIL import Image, ImageOps
-
-    expected = {
-        "jpg": b"\xff\xd8\xff",
-        "jpeg": b"\xff\xd8\xff",
-        "png": b"\x89PNG\r\n\x1a\n",
-    }
-    if extension == "webp":
-        if not (len(content) >= 12 and content.startswith(b"RIFF") and content[8:12] == b"WEBP"):
-            raise HTTPException(status_code=400, detail="That image does not match its type")
-    elif not content.startswith(expected[extension]):
-        raise HTTPException(status_code=400, detail="That image does not match its type")
-    try:
-        Image.MAX_IMAGE_PIXELS = 20_000_000
-        with Image.open(BytesIO(content)) as image:
-            image.verify()
-        with Image.open(BytesIO(content)) as image:
-            if image.width > 8000 or image.height > 8000 or image.width * image.height > 20_000_000:
-                raise HTTPException(status_code=400, detail="That image is too large to store")
-            clean = ImageOps.exif_transpose(image)
-            if clean.mode not in {"RGB", "L"}:
-                clean = clean.convert("RGB")
-            buffer = BytesIO()
-            if extension == "png":
-                clean.save(buffer, format="PNG")
-            elif extension == "webp":
-                clean.save(buffer, format="WEBP", quality=85)
-            else:
-                clean.save(buffer, format="JPEG", quality=85)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail="That image could not be read") from exc
-    return buffer.getvalue()
+    return clean_stored_image(content, extension)
 
 
 def _instruction_kind(content: bytes, extension: str) -> None:

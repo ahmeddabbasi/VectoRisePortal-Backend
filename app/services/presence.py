@@ -11,21 +11,15 @@ from app.models.user import User
 from app.models.work_presence import PresenceDay, WorkSegment
 from app.services.settings_service import SettingsService
 
-TRACKING_NOTICE = (
-    "While you are checked in, the portal records whether you are active, idle, or away. "
-    "On Chrome and Edge it can use system activity detection, which does not read what you type "
-    "and does not take screenshots. Keep this tab open while you are checked in."
-)
-PRESENCE_POLICY_VERSION = "1"
+TRACKING_NOTICE = "We track portal activity during work hours. Please visit the portal at least every 45 minutes."
+PRESENCE_POLICY_VERSION = "2"
+_LEGACY_KINDS = {"no_signal", "unverified"}
 
 
 def presence_acknowledged(user: User | None) -> bool:
     if user is None:
         return False
-    if user.presence_policy_version == PRESENCE_POLICY_VERSION:
-        return True
-    # An acknowledgement recorded before versions existed still covers this policy.
-    return bool(user.presence_ack_at) and not user.presence_policy_version
+    return user.presence_policy_version == PRESENCE_POLICY_VERSION
 
 
 class PresenceService:
@@ -33,11 +27,21 @@ class PresenceService:
         self.db = db
         self.settings = SettingsService(db)
 
-    def idle_after(self) -> timedelta:
-        return timedelta(minutes=max(1, self.settings.get_int("idle_threshold_minutes", 20)))
+    def enabled(self) -> bool:
+        return self.settings.get_bool("engagement_tracking_enabled", True)
 
-    def signal_gap(self) -> timedelta:
-        return timedelta(seconds=max(30, self.settings.get_int("idle_signal_gap_seconds", 180)))
+    def window(self) -> timedelta:
+        return timedelta(minutes=max(5, self.settings.get_int("engagement_window_minutes", 45)))
+
+    def reminder_after(self) -> timedelta:
+        minutes = self.settings.get_int("engagement_reminder_minutes", 40)
+        return timedelta(minutes=max(1, min(minutes, int(self.window().total_seconds() // 60) - 1)))
+
+    def confirm_after(self) -> timedelta:
+        return timedelta(seconds=max(15, self.settings.get_int("engagement_confirm_seconds", 120)))
+
+    def ping_gap(self) -> timedelta:
+        return timedelta(seconds=max(15, self.settings.get_int("engagement_ping_seconds", 60)))
 
     def break_cap(self) -> timedelta:
         return timedelta(minutes=max(1, self.settings.get_int("manual_break_minutes", 25)))
@@ -47,33 +51,53 @@ class PresenceService:
         self._close_open(employee.id, record.work_date, now)
         self.db.add(self._segment(employee.id, record, "work", now))
         state = self._day(employee.id, record.work_date)
-        state.last_input_at = now
-        state.last_signal_at = now
+        state.last_engagement_at = now
+        state.last_ping_at = now
+        state.return_started_at = None
+        state.reminder_for = None
 
     def on_check_out(self, employee: Employee, record: AttendanceRecord, now: datetime | None = None) -> None:
         self._close_open(employee.id, record.work_date, as_utc(now or now_utc()))
 
-    def heartbeat(
-        self,
-        employee: Employee,
-        activity: bool,
-        now: datetime | None = None,
-        source: str = "portal",
-        screen: str = "unknown",
-    ) -> dict:
+    def heartbeat(self, employee: Employee, activity: bool = False, now: datetime | None = None, **_ignored) -> dict:
+        """Old heartbeat route. It no longer credits work or idle."""
+        return self.snapshot(employee, now)
+
+    def engage(self, employee: Employee, visible: bool, focused: bool, interacted: bool, now: datetime | None = None) -> dict:
         now = as_utc(now or now_utc())
         record = self._any_open(employee.id)
-        if record:
-            state = self._day(employee.id, record.work_date)
-            if state.last_input_at is None:
-                state.last_input_at = record.check_in_at
-            state.last_signal_at = now
-            state.last_source = source if source in {"system", "portal", "unverified"} else "portal"
-            if state.last_source == "system" and screen == "locked":
-                state.last_input_at = now - self.idle_after()
-            elif state.last_source != "unverified" and activity:
-                state.last_input_at = now
-            self._reconcile(employee, record, state, now)
+        if not record or not (visible and focused and interacted):
+            return self.snapshot(employee, now)
+        state = self._day(employee.id, record.work_date)
+        if state.last_engagement_at is None:
+            state.last_engagement_at = record.check_in_at
+        if state.last_ping_at and now - as_utc(state.last_ping_at) < self.ping_gap():
+            return self.snapshot(employee, now)
+        open_segment = self._open_segment(employee.id, record.work_date)
+        if open_segment and open_segment.kind == "break":
+            state.last_ping_at = now
+            return self.snapshot(employee, now)
+        last = as_utc(state.last_engagement_at or record.check_in_at)
+        idle_at = last + self.window()
+        if self.enabled() and now >= idle_at:
+            gap = self.ping_gap() + timedelta(seconds=20)
+            if state.return_started_at and state.last_ping_at and now - as_utc(state.last_ping_at) > gap:
+                state.return_started_at = None
+            state.last_ping_at = now
+            if state.return_started_at is None:
+                state.return_started_at = now
+            elif now - as_utc(state.return_started_at) >= self.confirm_after():
+                started = as_utc(state.return_started_at)
+                self._close_open(employee.id, record.work_date, started)
+                self.db.add(self._segment(employee.id, record, "work", started))
+                state.last_engagement_at = started
+                state.return_started_at = None
+                state.reminder_for = None
+        else:
+            state.last_ping_at = now
+            state.last_engagement_at = now
+            state.return_started_at = None
+            state.reminder_for = None
         return self.snapshot(employee, now)
 
     def start_break(self, employee: Employee, user: User | None = None, now: datetime | None = None) -> dict:
@@ -97,8 +121,10 @@ class PresenceService:
             self._close_open(employee.id, record.work_date, now)
             self.db.add(self._segment(employee.id, record, "work", now))
             state = self._day(employee.id, record.work_date)
-            state.last_input_at = now
-            state.last_signal_at = now
+            state.last_engagement_at = now
+            state.last_ping_at = now
+            state.return_started_at = None
+            state.reminder_for = None
             self._log(user, employee, "break_ended", record.id)
         return self.snapshot(employee, now)
 
@@ -113,8 +139,8 @@ class PresenceService:
         checked_in = bool(record and record.check_in_at and not record.check_out_at)
         if checked_in:
             state = self._day(employee.id, work_date)
-            if state.last_input_at is None and record.check_in_at:
-                state.last_input_at = record.check_in_at
+            if state.last_engagement_at is None and record.check_in_at:
+                state.last_engagement_at = record.check_in_at
             self._reconcile(employee, record, state, now)
         totals = self.totals(employee.id, work_date, now)
         open_segment = self._open_segment(employee.id, work_date) if checked_in else None
@@ -123,8 +149,6 @@ class PresenceService:
             status = "working"
         elif status == "break":
             status = "on_break"
-        elif status == "no_signal":
-            status = "no_signal"
         cap = int(self.break_cap().total_seconds())
         remaining = max(0, cap - totals["break"])
         scheduled = 0
@@ -139,10 +163,9 @@ class PresenceService:
             "worked_seconds": totals["work"],
             "idle_seconds": totals["idle"],
             "break_seconds": totals["break"],
-            "no_signal_seconds": totals["no_signal"],
-            "unverified_seconds": totals["unverified"],
-            "unverified_cap_seconds": self.settings.get_int("unverified_work_cap_minutes", 240) * 60,
-            "activity_source": (self._day(employee.id, work_date).last_source if checked_in else None),
+            "legacy_seconds": totals["legacy"],
+            "next_visit_seconds": self._next_visit(record, work_date, now) if checked_in else 0,
+            "window_minutes": int(self.window().total_seconds() // 60),
             "break_allowance_seconds": cap,
             "break_remaining_seconds": remaining,
             "scheduled_seconds": scheduled,
@@ -153,13 +176,15 @@ class PresenceService:
 
     def totals(self, employee_id: int, work_date, now: datetime | None = None) -> dict[str, int]:
         now = as_utc(now or now_utc())
-        totals = {"work": 0, "idle": 0, "break": 0, "no_signal": 0, "unverified": 0}
+        totals = {"work": 0, "idle": 0, "break": 0, "legacy": 0}
         for segment in self.db.query(WorkSegment).filter(WorkSegment.employee_id == employee_id, WorkSegment.work_date == work_date):
-            if segment.kind not in totals:
-                continue
             end = as_utc(segment.ended_at) if segment.ended_at else now
             start = as_utc(segment.started_at)
-            totals[segment.kind] += max(0, int((end - start).total_seconds()))
+            seconds = max(0, int((end - start).total_seconds()))
+            if segment.kind in _LEGACY_KINDS:
+                totals["legacy"] += seconds
+            elif segment.kind in totals:
+                totals[segment.kind] += seconds
         return totals
 
     def timeline(self, employee_id: int, work_date) -> list[dict]:
@@ -171,7 +196,9 @@ class PresenceService:
         )
         return [
             {
-                "kind": row.kind,
+                "kind": "legacy" if row.kind in _LEGACY_KINDS else row.kind,
+                "legacy": row.kind in _LEGACY_KINDS,
+                "method": "legacy method" if row.kind in _LEGACY_KINDS else "engagement",
                 "started_at": as_utc(row.started_at).isoformat(),
                 "ended_at": as_utc(row.ended_at).isoformat() if row.ended_at else None,
             }
@@ -181,8 +208,12 @@ class PresenceService:
     def _reconcile(self, employee: Employee, record: AttendanceRecord, state: PresenceDay, now: datetime) -> None:
         self._enforce_break_cap(employee, record, state, now)
         open_segment = self._open_segment(employee.id, record.work_date)
+        if open_segment and open_segment.kind in _LEGACY_KINDS:
+            open_segment.ended_at = now
+            open_segment = None
         kind, start = self._desired(state, record, open_segment, now)
         if open_segment and open_segment.kind == kind:
+            self._maybe_remind(employee, record, state, now)
             return
         if open_segment:
             cut = start if start >= as_utc(open_segment.started_at) else as_utc(open_segment.started_at)
@@ -191,24 +222,64 @@ class PresenceService:
                 start = cut
         self.db.add(self._segment(employee.id, record, kind, start))
         self.db.flush()
+        self._maybe_remind(employee, record, state, now)
 
     def _desired(self, state: PresenceDay, record: AttendanceRecord, open_segment: WorkSegment | None, now: datetime) -> tuple[str, datetime]:
         if open_segment and open_segment.kind == "break":
             return "break", as_utc(open_segment.started_at)
-        last_signal = as_utc(state.last_signal_at) if state.last_signal_at else None
-        last_input = as_utc(state.last_input_at or record.check_in_at)
-        source = state.last_source or "portal"
-        if last_signal and now - last_signal > self.signal_gap():
-            return "no_signal", last_signal
-        if source == "unverified":
-            if open_segment and open_segment.kind == "unverified":
-                return "unverified", as_utc(open_segment.started_at)
-            return "unverified", now
-        if now - last_input >= self.idle_after():
-            return "idle", last_input
+        last = as_utc(state.last_engagement_at or record.check_in_at)
+        if not self.enabled():
+            return "work", as_utc(open_segment.started_at) if open_segment and open_segment.kind == "work" else last
+        if now >= last + self.window():
+            return "idle", last + self.window()
         if open_segment and open_segment.kind == "work":
             return "work", as_utc(open_segment.started_at)
-        return "work", now
+        return "work", last
+
+    def _maybe_remind(self, employee: Employee, record: AttendanceRecord, state: PresenceDay, now: datetime) -> None:
+        if not self.enabled():
+            return
+        open_segment = self._open_segment(employee.id, record.work_date)
+        if open_segment and open_segment.kind == "break":
+            return
+        last = as_utc(state.last_engagement_at or record.check_in_at)
+        if state.reminder_for and as_utc(state.reminder_for) == last:
+            return
+        if not (last + self.reminder_after() <= now < last + self.window()):
+            return
+        from app.services.notifications import NotificationService
+
+        NotificationService(self.db).notify_employee(
+            employee.id,
+            "Please visit the portal",
+            f"Please visit the portal to stay marked as working. A short visit every {int(self.window().total_seconds() // 60)} minutes keeps your clock running.",
+            "attendance",
+            "/employee/dashboard",
+        )
+        state.reminder_for = last
+
+    def _next_visit(self, record: AttendanceRecord | None, work_date, now: datetime) -> int:
+        if not record or not self.enabled():
+            return 0
+        state = self._day(record.employee_id, work_date)
+        open_segment = self._open_segment(record.employee_id, work_date)
+        if open_segment and open_segment.kind in {"break", "idle"}:
+            return 0
+        last = as_utc(state.last_engagement_at or record.check_in_at)
+        return max(0, int((last + self.window() - now).total_seconds()))
+
+    def process_open_checkins(self, now: datetime | None = None) -> int:
+        now = as_utc(now or now_utc())
+        rows = (
+            self.db.query(AttendanceRecord)
+            .filter(AttendanceRecord.check_in_at.isnot(None), AttendanceRecord.check_out_at.is_(None))
+            .all()
+        )
+        for record in rows:
+            employee = self.db.get(Employee, record.employee_id)
+            if employee:
+                self.snapshot(employee, now)
+        return len(rows)
 
     def _enforce_break_cap(self, employee: Employee, record: AttendanceRecord, state: PresenceDay, now: datetime) -> None:
         open_segment = self._open_segment(employee.id, record.work_date)
@@ -224,8 +295,10 @@ class PresenceService:
                 end_at = now
             open_segment.ended_at = end_at
             self.db.add(self._segment(employee.id, record, "work", end_at))
-            state.last_input_at = end_at
-            state.last_signal_at = now
+            state.last_engagement_at = end_at
+            state.last_ping_at = end_at
+            state.return_started_at = None
+            state.reminder_for = None
             self.db.flush()
             self._notify_cap(employee, end_at)
 

@@ -39,3 +39,9 @@ services:
         value: VectoRise
       - key: PORTAL_PUBLIC_URL
         value: https://portal.vectorise.dev
+      - key: KEEPALIVE_ENABLED
+        value: "true"
+      - key: KEEPALIVE_URL
+        value: https://vectoriseportal-backend.onrender.com
+      - key: KEEPALIVE_INTERVAL_MINUTES
+        value: "10"

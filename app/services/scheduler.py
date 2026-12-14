@@ -88,6 +88,20 @@ def run_project_reminders() -> None:
         db.close()
 
 
+def _run_engagement() -> None:
+    from app.services.presence import PresenceService
+
+    db = SessionLocal()
+    try:
+        PresenceService(db).process_open_checkins()
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Engagement check failed")
+    finally:
+        db.close()
+
+
 def _run_reminders() -> None:
     from app.services.weekly_schedule import WeeklyScheduleService
 
@@ -96,7 +110,9 @@ def _run_reminders() -> None:
         WeeklyScheduleService(db).send_due_reminders()
         db.commit()
         from app.services.mailer import process_outbox
+        from app.services.presence import PresenceService
 
+        PresenceService(db).process_open_checkins()
         process_outbox(db)
     except Exception:
         db.rollback()
@@ -145,6 +161,14 @@ def start_scheduler() -> BackgroundScheduler:
         id="daily_jobs",
         replace_existing=True,
         misfire_grace_time=6 * 60 * 60,
+        coalesce=True,
+    )
+    _scheduler.add_job(
+        _run_engagement,
+        IntervalTrigger(minutes=1),
+        id="engagement_idle",
+        replace_existing=True,
+        misfire_grace_time=10 * 60,
         coalesce=True,
     )
     _scheduler.add_job(

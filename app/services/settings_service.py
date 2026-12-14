@@ -99,18 +99,17 @@ DEFAULT_SETTINGS = {
 
     "document_max_per_kind": ("5", "Maximum instruction or submission files on one task"),
 
-    "idle_threshold_minutes": ("20", "Minutes without input before idle time starts"),
-
-    "idle_signal_gap_seconds": ("180", "Seconds without a heartbeat before the state is no signal"),
-
     "manual_break_minutes": ("25", "Manual break allowance per Pakistan day"),
+    "engagement_window_minutes": ("45", "Minutes between portal visits before idle starts"),
+    "engagement_reminder_minutes": ("40", "Minutes without a visit before the reminder"),
+    "engagement_confirm_seconds": ("120", "Seconds a return must last before idle ends"),
+    "engagement_ping_seconds": ("60", "Minimum seconds between engagement pings"),
+    "engagement_tracking_enabled": ("true", "Count idle when a checked-in employee does not visit the portal"),
     "late_checkout_threshold_minutes": ("60", "Minutes after the shift end before a check-out is late"),
     "overtime_cap_minutes": ("120", "Minutes after the shift end that still count as work"),
     "open_shift_buffer_minutes": ("120", "Extra minutes after the shift end before a missing check-out is raised"),
     "waive_late_checkout_within_cap": ("true", "Do not deduct when the check-out is inside the overtime cap"),
     "late_checkout_penalty": ("5", "Points deducted for a late check-out outside the overtime cap"),
-    "unverified_work_cap_minutes": ("240", "Unverified background time that still counts as work each day"),
-
 }
 
 
@@ -205,6 +204,8 @@ class SettingsService:
             "project_remind_owner",
             "project_remind_members",
             "project_remind_lead",
+            "engagement_tracking_enabled",
+            "waive_late_checkout_within_cap",
         }
         if key in clocks:
             if not valid_clock(cleaned):
@@ -272,14 +273,31 @@ class SettingsService:
                 upper = 25
             elif key == "document_max_per_kind":
                 upper = 20
-            elif key == "idle_threshold_minutes":
+            elif key == "engagement_window_minutes":
                 upper = 180
-            elif key == "idle_signal_gap_seconds":
-                upper = 900
+                if number < 5:
+                    raise HTTPException(status_code=400, detail="The visit window must be at least 5 minutes")
+            elif key == "engagement_reminder_minutes":
+                upper = 179
+                if number < 1:
+                    raise HTTPException(status_code=400, detail="The reminder must be at least 1 minute")
+            elif key == "engagement_confirm_seconds":
+                upper = 600
+                if number < 15:
+                    raise HTTPException(status_code=400, detail="Confirmation must be at least 15 seconds")
+            elif key == "engagement_ping_seconds":
+                upper = 120
+                if number < 15:
+                    raise HTTPException(status_code=400, detail="The ping interval must be at least 15 seconds")
             elif key == "manual_break_minutes":
                 upper = 120
             if number < 0 or number > upper:
                 raise HTTPException(status_code=400, detail="Setting is outside the allowed range")
+            if key in {"engagement_window_minutes", "engagement_reminder_minutes"}:
+                window = number if key == "engagement_window_minutes" else self.get_int("engagement_window_minutes", 45)
+                reminder = number if key == "engagement_reminder_minutes" else self.get_int("engagement_reminder_minutes", 40)
+                if reminder >= window:
+                    raise HTTPException(status_code=400, detail="The reminder must be earlier than the visit window")
             cleaned = str(number)
         row = self.db.query(SystemSetting).filter(SystemSetting.key == key).first()
         if row:

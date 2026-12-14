@@ -25,6 +25,13 @@ class HeartbeatIn(BaseModel):
     screen: str = "unknown"
 
 
+class EngageIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    visible: bool = False
+    focused: bool = False
+    interacted: bool = False
+
+
 def _employee(user: User, db: Session) -> Employee:
     if not user.employee_id:
         raise HTTPException(status_code=403, detail="You cannot view this attendance")
@@ -37,7 +44,18 @@ def _employee(user: User, db: Session) -> Employee:
 @router.post("/api/employee/presence/heartbeat")
 def heartbeat(payload: HeartbeatIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     employee = _employee(user, db)
-    snapshot = PresenceService(db).heartbeat(employee, bool(payload.activity), source=payload.source, screen=payload.screen)
+    snapshot = PresenceService(db).heartbeat(employee)
+    from app.services.presence import presence_acknowledged
+
+    snapshot["acknowledged"] = presence_acknowledged(user)
+    db.commit()
+    return snapshot
+
+
+@router.post("/api/employee/presence/engage")
+def engage(payload: EngageIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    employee = _employee(user, db)
+    snapshot = PresenceService(db).engage(employee, payload.visible, payload.focused, payload.interacted)
     from app.services.presence import presence_acknowledged
 
     snapshot["acknowledged"] = presence_acknowledged(user)

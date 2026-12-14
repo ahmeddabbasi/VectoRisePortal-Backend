@@ -54,48 +54,68 @@ class PresenceTests(unittest.TestCase):
     def tearDown(self):
         self.db.close()
 
-    def test_nineteen_minutes_stay_work_and_twenty_become_idle_from_the_last_input(self):
-        at_nineteen = self.service.heartbeat(self.employee, False, self.now + timedelta(minutes=19))
-        self.assertEqual(at_nineteen["status"], "working")
-        self.assertGreater(at_nineteen["worked_seconds"], 18 * 60)
-        at_twenty = self.service.heartbeat(self.employee, False, self.now + timedelta(minutes=20))
-        self.db.commit()
-        self.assertEqual(at_twenty["status"], "idle")
-        self.assertLess(at_twenty["worked_seconds"], 60)
-        self.assertGreaterEqual(at_twenty["idle_seconds"], 20 * 60)
+    def _visit(self, at):
+        return self.service.engage(self.employee, True, True, True, at)
 
-    def test_activity_resumes_work_and_a_hidden_tab_does_not_stop_the_clock(self):
-        self.service.heartbeat(self.employee, False, self.now + timedelta(minutes=20))
-        resumed = self.service.heartbeat(self.employee, True, self.now + timedelta(minutes=25))
-        self.assertEqual(resumed["status"], "working")
-        hidden = self.service.heartbeat(self.employee, False, self.now + timedelta(minutes=30))
+    def test_idle_starts_at_45_minutes_and_the_window_counts_as_work(self):
+        at_forty_four = self.service.snapshot(self.employee, self.now + timedelta(minutes=44))
+        self.assertEqual(at_forty_four["status"], "working")
+        self.assertGreater(at_forty_four["worked_seconds"], 43 * 60)
+        at_forty_five = self.service.snapshot(self.employee, self.now + timedelta(minutes=45))
+        self.assertEqual(at_forty_five["status"], "idle")
+        self.assertGreaterEqual(at_forty_five["worked_seconds"], 44 * 60)
+        self.assertLess(at_forty_five["idle_seconds"], 90)
+
+    def test_the_reminder_fires_once_and_a_visit_clears_it(self):
+        from app.models.notification import Notification
+
+        self.service.snapshot(self.employee, self.now + timedelta(minutes=40))
+        self.service.snapshot(self.employee, self.now + timedelta(minutes=41))
+        self.db.commit()
+        notes = self.db.query(Notification).filter(Notification.user_id == self.user.id).all()
+        self.assertEqual(len(notes), 1)
+        self._visit(self.now + timedelta(minutes=42))
+        self.service.snapshot(self.employee, self.now + timedelta(minutes=82))
+        self.db.commit()
+        self.assertEqual(self.db.query(Notification).filter(Notification.user_id == self.user.id).count(), 2)
+
+    def test_leaving_during_confirmation_keeps_idle_and_a_full_return_ends_it(self):
+        self.service.snapshot(self.employee, self.now + timedelta(minutes=45))
+        early = self._visit(self.now + timedelta(minutes=50))
+        self.assertEqual(early["status"], "idle")
+        left = self._visit(self.now + timedelta(minutes=54))
+        self.assertEqual(left["status"], "idle")
+        self._visit(self.now + timedelta(minutes=60))
+        self._visit(self.now + timedelta(minutes=61))
+        done = self._visit(self.now + timedelta(minutes=62))
+        self.assertEqual(done["status"], "working")
+        self.assertGreater(done["next_visit_seconds"], 40 * 60)
+
+    def test_a_hidden_tab_does_not_count_and_a_closed_tab_becomes_idle(self):
+        hidden = self.service.engage(self.employee, False, False, True, self.now + timedelta(minutes=10))
         self.assertEqual(hidden["status"], "working")
+        later = self.service.snapshot(self.employee, self.now + timedelta(minutes=46))
+        self.assertEqual(later["status"], "idle")
 
-    def test_a_silent_gap_is_no_signal_and_does_not_extend_worked_time(self):
-        self.service.heartbeat(self.employee, True, self.now + timedelta(minutes=10))
-        self.db.commit()
-        quiet = self.service.snapshot(self.employee, self.now + timedelta(minutes=10, seconds=181))
-        self.assertEqual(quiet["status"], "no_signal")
-        self.assertLess(quiet["worked_seconds"], 11 * 60)
-        self.assertGreater(quiet["no_signal_seconds"], 180)
-
-    def test_a_client_timestamp_cannot_extend_worked_time(self):
+    def test_a_rapid_or_forged_ping_cannot_extend_worked_time(self):
         payload = HeartbeatIn.model_validate({"activity": True, "at": "1999-01-01T00:00:00Z", "worked_seconds": 99999})
-        self.assertTrue(payload.activity)
         self.assertFalse(hasattr(payload, "at"))
-        beat = self.service.heartbeat(self.employee, payload.activity, self.now + timedelta(seconds=30))
-        self.assertLess(beat["worked_seconds"], 120)
+        first = self._visit(self.now + timedelta(minutes=10))
+        second = self._visit(self.now + timedelta(minutes=10, seconds=10))
+        self.assertAlmostEqual(first["next_visit_seconds"] - second["next_visit_seconds"], 10, delta=2)
+        beat = self.service.heartbeat(self.employee, True, self.now + timedelta(minutes=56))
+        self.assertEqual(beat["status"], "idle")
+        self.assertLess(beat["worked_seconds"], 56 * 60)
+        self.assertGreater(beat["worked_seconds"], 54 * 60)
 
-    def test_break_cap_excludes_idle_and_a_second_start_does_not_stack(self):
-        self.service.heartbeat(self.employee, False, self.now + timedelta(minutes=20))
-        self.service.start_break(self.employee, self.user, self.now + timedelta(minutes=30))
-        again = self.service.start_break(self.employee, self.user, self.now + timedelta(minutes=31))
-        self.db.commit()
-        self.assertEqual(self.db.query(WorkSegment).filter(WorkSegment.kind == "break", WorkSegment.ended_at.is_(None)).count(), 1)
-        ended = self.service.snapshot(self.employee, self.now + timedelta(minutes=56))
+    def test_a_manual_break_pauses_idle_and_restarts_the_visit_window(self):
+        self.service.start_break(self.employee, self.user, self.now + timedelta(minutes=10))
+        during = self.service.snapshot(self.employee, self.now + timedelta(minutes=20))
+        self.assertEqual(during["status"], "on_break")
+        self.assertEqual(during["idle_seconds"], 0)
+        ended = self.service.end_break(self.employee, self.user, self.now + timedelta(minutes=20))
         self.assertEqual(ended["status"], "working")
-        self.assertLessEqual(ended["break_seconds"], 25 * 60 + 1)
-        self.assertGreater(ended["idle_seconds"], 20 * 60)
+        self.assertGreater(ended["next_visit_seconds"], 40 * 60)
 
     def test_previous_checkout_blocks_until_it_is_recorded(self):
         self.record.work_date = today_pkt() - timedelta(days=1)
@@ -114,7 +134,85 @@ class PresenceTests(unittest.TestCase):
         pack = week_pack(self.db, self.employee, today_pkt())
         content = render_pdf(pack)
         self.assertTrue(content.startswith(b"%PDF"))
-        self.assertEqual(pack["summary"]["present"] + pack["summary"]["late"], pack["summary"]["present"] + pack["summary"]["late"])
+        self.assertIn("legacy_minutes", pack["summary"])
+        self.assertEqual(pack["summary"]["idle_minutes"], 0)
+
+    def test_an_open_overnight_check_in_stays_on_the_check_in_date(self):
+        later = self.now + timedelta(hours=8)
+        snap = self.service.snapshot(self.employee, later)
+        self.assertEqual(snap["status"], "idle")
+        self.assertEqual(self.record.work_date, today_pkt())
+        self.assertGreaterEqual(snap["worked_seconds"], 44 * 60)
+        self.assertLess(snap["worked_seconds"], 46 * 60)
+        self.assertGreater(snap["idle_seconds"], 6 * 3600)
+
+    def test_images_and_upload_routes_use_the_shared_module(self):
+        from io import BytesIO
+
+        from fastapi import HTTPException
+        from PIL import Image
+
+        from app.core.uploads import clean_stored_image, safe_upload_name
+
+        image = Image.new("RGB", (16, 16), "red")
+        raw = BytesIO()
+        image.save(raw, format="JPEG", quality=85)
+        payload = raw.getvalue()
+        self.assertTrue(payload.startswith(b"\xff\xd8\xff"))
+        stored = clean_stored_image(payload, "jpg")
+        self.assertTrue(stored.startswith(b"\xff\xd8\xff"))
+        self.assertNotIn(b"GPS", stored)
+        with self.assertRaises(HTTPException):
+            clean_stored_image(b"\xff\xd8\xff" + b"not-a-jpeg", "jpg")
+        with self.assertRaises(HTTPException):
+            safe_upload_name("../secret.jpg", {"jpg"})
+        with self.assertRaises(HTTPException):
+            safe_upload_name("notes.pdf.jpg", {"jpg", "pdf"})
+        root = Path(__file__).resolve().parents[1] / "app" / "api"
+        for path in root.glob("*.py"):
+            text = path.read_text(encoding="utf-8")
+            if "UploadFile" not in text:
+                continue
+            self.assertTrue(
+                "read_instruction_upload" in text or "read_submission_upload" in text or "save_portrait" in text,
+                path.name,
+            )
+
+    def test_svg_is_rejected_and_keepalive_stays_off_in_tests(self):
+        from fastapi import HTTPException
+
+        from app.core.uploads import clean_stored_image
+        from app.services.keepalive import interval_seconds, public_health_url
+        from app.config import settings
+
+        with self.assertRaises(HTTPException):
+            clean_stored_image(b"<svg xmlns='http://www.w3.org/2000/svg'/>", "png")
+        self.assertFalse(settings.keepalive_on)
+        self.assertGreaterEqual(interval_seconds(), 5 * 60)
+        self.assertLessEqual(interval_seconds(), 14 * 60)
+        self.assertEqual(public_health_url(), "")
+        import tempfile
+
+        from app.services import keepalive
+
+        handle = tempfile.NamedTemporaryFile(delete=False)
+        handle.close()
+        os.remove(handle.name)
+        os.environ["KEEPALIVE_LOCK"] = handle.name
+        self.assertTrue(keepalive._acquire_once())
+        self.assertFalse(keepalive._acquire_once())
+        keepalive._release()
+        os.environ.pop("KEEPALIVE_LOCK", None)
+        os.environ["KEEPALIVE_URL"] = "http://127.0.0.1:8000"
+        self.assertEqual(public_health_url(), "")
+        os.environ["KEEPALIVE_URL"] = "https://vectoriseportal-backend.onrender.com"
+        self.assertEqual(public_health_url(), "https://vectoriseportal-backend.onrender.com/health")
+        os.environ["KEEPALIVE_INTERVAL_MINUTES"] = "1"
+        self.assertEqual(interval_seconds(), 5 * 60)
+        os.environ["KEEPALIVE_INTERVAL_MINUTES"] = "30"
+        self.assertEqual(interval_seconds(), 14 * 60)
+        os.environ.pop("KEEPALIVE_URL", None)
+        os.environ.pop("KEEPALIVE_INTERVAL_MINUTES", None)
 
 
 if __name__ == "__main__":

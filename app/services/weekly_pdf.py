@@ -174,6 +174,8 @@ def _story(pack: dict, width: float) -> list:
     story.append(KeepTogether([Paragraph("Check-in time and scheduled start", styles["caption"]), LollipopChart(days, width)]))
     story.append(Spacer(1, 6))
     story.append(KeepTogether([Paragraph("Worked, idle and manual break", styles["caption"]), StackedBars(days, width)]))
+    if int((pack.get("summary") or {}).get("legacy_minutes") or 0) > 0:
+        story.append(Paragraph("Earlier idle used the previous method and is shown as history only. It is not included in these totals.", styles["caption"]))
     story.append(PageBreak())
 
     story.append(Paragraph("Performance", styles["section"]))
