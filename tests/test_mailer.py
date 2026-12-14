@@ -20,6 +20,7 @@ from app.config import settings
 from app.database import Base, SessionLocal, engine
 from app.models.employee import Employee
 from app.models.user import User
+from app.core.time import now_utc
 from app.services.auth import hash_password
 from app.services.mailer import compose, deliver, inbox_path, send_for_user
 
@@ -102,7 +103,14 @@ class MailerTests(unittest.TestCase):
             employee.notification_email = "ada.inbox@example.com"
             db.commit()
             with patch("app.services.mailer.deliver", return_value="ok") as opened:
-                sent = send_for_user(db, payload)
+                still_skipped = send_for_user(db, payload)
+            self.assertEqual(still_skipped, "skipped")
+            opened.assert_not_called()
+            user.verified_notification_email = "ada.inbox@example.com"
+            user.notification_email_verified_at = now_utc()
+            db.commit()
+            with patch("app.services.mailer.deliver", return_value="ok") as opened:
+                sent = send_for_user(db, {**payload, "dedupe_key": "ada-verified"})
             self.assertEqual(sent, "ok")
             self.assertEqual(opened.call_args.args[0], "ada.inbox@example.com")
             admin = User(
@@ -118,9 +126,16 @@ class MailerTests(unittest.TestCase):
             self.assertEqual(skipped_admin, "skipped")
             opened.assert_not_called()
             with patch("app.services.mailer.deliver", return_value="ok") as opened:
-                sent_admin = send_for_user(db, {**payload, "user_id": admin.id, "to_account": True})
+                still_admin = send_for_user(db, {**payload, "user_id": admin.id, "to_account": True, "dedupe_key": "admin-unverified"})
+            self.assertEqual(still_admin, "skipped")
+            opened.assert_not_called()
+            admin.verified_notification_email = "admin.notify@example.com"
+            admin.notification_email_verified_at = now_utc()
+            db.commit()
+            with patch("app.services.mailer.deliver", return_value="ok") as opened:
+                sent_admin = send_for_user(db, {**payload, "user_id": admin.id, "dedupe_key": "admin-verified"})
             self.assertEqual(sent_admin, "ok")
-            self.assertEqual(opened.call_args.args[0], "admin.mail@example.com")
+            self.assertEqual(opened.call_args.args[0], "admin.notify@example.com")
         finally:
             db.close()
 

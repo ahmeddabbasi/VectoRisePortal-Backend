@@ -292,6 +292,10 @@ class AttendanceRecordOut(BaseModel):
     minutes_late: int | None = None
     minutes_short: int | None = None
     overtime_minutes: int | None = None
+    late_checkout: bool = False
+    counted_minutes: int | None = None
+    unverified_minutes: int | None = None
+    review_status: str | None = None
     hours_label: str | None = None
     attendance_text: str | None = None
     attendance_detail: str | None = None

@@ -11,6 +11,7 @@ from urllib.request import Request, urlopen
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.core.time import as_utc, now_utc
 from app.database import SessionLocal
 from app.models.employee import Employee
 from app.models.user import User
@@ -106,22 +107,109 @@ def _saved_email(employee: Employee | None) -> str:
 
 
 def send_for_user(db: Session, payload: dict) -> str:
+    from app.models.email_outbox import EmailOutbox
+
     user = db.query(User).filter(User.id == payload["user_id"]).first()
     if not user or not user.is_active:
         return "skipped"
+    email = (user.verified_notification_email or "").strip()
+    if not user.notification_email_verified_at or "@" not in email or len(email) > 255:
+        return "skipped"
+    category = _email_category(str(payload.get("category") or "system"))
+    prefs = set((user.notification_prefs or "tasks,schedules,attendance,reviews,reports,system").split(","))
+    if category not in prefs:
+        return "skipped"
+    key = str(payload.get("dedupe_key") or "")
+    if key and db.query(EmailOutbox).filter(EmailOutbox.dedupe_key == key).first():
+        return "duplicate"
     employee = db.query(Employee).filter(Employee.id == user.employee_id).first() if user.employee_id else None
-    saved = _saved_email(employee)
-    if user.role == "employee":
-        email = saved
-    elif user.role == "admin" and payload.get("to_account"):
-        email = saved or (user.email or "").strip()
-    else:
-        return "skipped"
-    if "@" not in email or len(email) > 255:
-        return "skipped"
     name = (employee.name if employee and employee.name else "") or email.split("@", 1)[0]
-    content = compose(name, str(payload.get("title") or ""), str(payload.get("message") or ""), payload.get("link"))
-    return deliver(email, name, content)
+    row = EmailOutbox(
+        user_id=user.id,
+        recipient=email,
+        subject=str(payload.get("title") or "VectoRise")[:200],
+        body=str(payload.get("message") or "")[:2000],
+        category=category,
+        link=payload.get("link"),
+        status="pending",
+        dedupe_key=key or f"user-{user.id}",
+    )
+    db.add(row)
+    db.commit()
+    process_outbox(db)
+    return "ok" if row.status == "sent" else row.status
+
+
+def _email_category(value: str) -> str:
+    mapping = {
+        "task": "tasks",
+        "schedule": "schedules",
+        "attendance": "attendance",
+        "review": "reviews",
+        "report": "reports",
+        "message": "system",
+        "system": "system",
+    }
+    return mapping.get(value, "system" if value not in mapping.values() else value)
+
+
+def process_outbox(db: Session) -> int:
+    from datetime import timedelta
+
+    from app.models.email_outbox import EmailOutbox
+
+    now = now_utc()
+    sent = 0
+    pending = (
+        db.query(EmailOutbox)
+        .filter(EmailOutbox.status == "pending", EmailOutbox.attempts < 5)
+        .order_by(EmailOutbox.created_at)
+        .limit(50)
+        .all()
+    )
+    by_user: dict[int, list] = {}
+    for row in pending:
+        by_user.setdefault(row.user_id, []).append(row)
+    for rows in by_user.values():
+        oldest = rows[0].created_at
+        if len(rows) > 1 and oldest and as_utc(oldest) > now - timedelta(minutes=10):
+            continue
+        hour_ago = now - timedelta(hours=1)
+        recent = (
+            db.query(EmailOutbox)
+            .filter(EmailOutbox.user_id == rows[0].user_id, EmailOutbox.status == "sent", EmailOutbox.sent_at >= hour_ago)
+            .count()
+        )
+        if recent >= 10:
+            rows[0].last_error = "Hourly email cap"
+            continue
+        user = db.query(User).filter(User.id == rows[0].user_id).first()
+        employee = db.query(Employee).filter(Employee.id == user.employee_id).first() if user and user.employee_id else None
+        name = (employee.name if employee and employee.name else "") or rows[0].recipient.split("@", 1)[0]
+        if len(rows) == 1:
+            title = rows[0].subject
+            message = rows[0].body
+            link = rows[0].link
+            chosen = rows
+        else:
+            title = f"{len(rows)} portal updates"
+            message = " ".join(row.subject for row in rows[:8])
+            link = "/notifications"
+            chosen = rows
+        content = compose(name, title, message, link)
+        result = deliver(rows[0].recipient, name, content)
+        for row in chosen:
+            row.attempts += 1
+            if result == "ok":
+                row.status = "sent"
+                row.sent_at = now
+                row.last_error = None
+                sent += 1
+            else:
+                row.status = "pending" if row.attempts < 5 else "failed"
+                row.last_error = "The email provider did not accept this message"
+        db.commit()
+    return sent
 
 
 def queue_notification_email(payload: dict) -> None:

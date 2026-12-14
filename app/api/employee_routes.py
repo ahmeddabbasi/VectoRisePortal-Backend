@@ -51,10 +51,13 @@ def _checkout_block(attendance_svc, employee_id: int, today: date):
     previous = attendance_svc.previous_open_checkout(employee_id, today)
     if not previous:
         return None
+    from app.core.time import format_pkt
+
     return {
-        "code": "CHECKOUT_MISSING_PREVIOUS_DAY",
+        "code": "CHECKOUT_REQUIRED_FIRST",
         "work_date": previous.work_date.isoformat(),
-        "message": f"Check-in is paused because {previous.work_date.isoformat()} has no check-out. An admin can record it on Attendance.",
+        "checked_in_at": format_pkt(previous.check_in_at),
+        "message": f"You have an open check-in from {format_pkt(previous.check_in_at)}. Please check out first.",
     }
 
 
@@ -71,7 +74,8 @@ def employee_dashboard(user: User = Depends(require_employee), db: Session = Dep
     task_svc = TaskService(db)
     schedule_svc = ScheduleService(db)
     today = today_pkt()
-    record = attendance_svc._get_record(employee.id, today)
+    open_record = attendance_svc.open_check_in(employee.id)
+    record = open_record or attendance_svc._get_record(employee.id, today)
     gate = attendance_svc.gate_view(employee.id)
     described = attendance_svc.describe(record)
     week_start = today - timedelta(days=today.weekday())
@@ -93,7 +97,7 @@ def employee_dashboard(user: User = Depends(require_employee), db: Session = Dep
         "scheduled_label": described["scheduled"] or (f"Scheduled {gate['scheduled_label']}" if gate.get("scheduled_label") else None),
         "hours_label": described["hours_label"],
         "schedule_state": gate,
-        "is_checked_in": bool(record and record.check_in_at and not record.check_out_at),
+        "is_checked_in": bool(open_record),
         "checkout_block": _checkout_block(attendance_svc, employee.id, today),
         "presence": _presence_snapshot(db, employee, user),
         "tasks": task_summary,

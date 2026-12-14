@@ -1,6 +1,7 @@
 from datetime import date
 
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.core.deps import require_admin
@@ -44,6 +45,7 @@ def list_attendance(
     start: date | None = None,
     end: date | None = None,
     limit: int = Query(500, le=2000),
+    late_only: bool = False,
     db: Session = Depends(get_db),
     _: User = Depends(require_admin),
 ):
@@ -54,7 +56,10 @@ def list_attendance(
         end = today_pkt()
         start = end - timedelta(days=90)
     service = AttendanceService(db)
-    records = service.list_records(employee_id, start, end)[:limit]
+    records = service.list_records(employee_id, start, end)
+    if late_only:
+        records = [row for row in records if row.late_checkout]
+    records = records[:limit]
     result = []
     for record in records:
         out = AttendanceRecordEnriched.model_validate(record)
@@ -71,6 +76,19 @@ def list_attendance(
 @router.get("/attendance/summary")
 def attendance_summary(db: Session = Depends(get_db), _: User = Depends(require_admin)):
     return AttendanceService(db).today_summary()
+
+
+class ExtraReview(BaseModel):
+    action: str
+    reason: str
+    minutes: int | None = None
+
+
+@router.put("/attendance/{record_id}/review")
+def review_late_checkout(record_id: int, payload: ExtraReview, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
+    record = AttendanceService(db).review_extra(record_id, admin, payload.action, payload.reason, payload.minutes)
+    db.commit()
+    return {"id": record.id, "review_status": record.review_status, "counted_minutes": record.counted_minutes}
 
 
 @router.put("/attendance/{record_id}/correct")

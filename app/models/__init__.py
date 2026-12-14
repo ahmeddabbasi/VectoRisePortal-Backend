@@ -30,6 +30,7 @@ from app.models.time_session import TimeSession
 from app.models.user import User
 from app.models.work_schedule import WorkSchedule
 from app.models.weekly_schedule import Holiday, WeeklySchedule, WeeklyScheduleDay
+from app.models.email_outbox import EmailOutbox, EmailVerification
 from app.models.work_presence import PresenceDay, WeeklyReportFile, WorkSegment
 
 __all__ = [

@@ -18,6 +18,7 @@ class PresenceDay(Base):
     work_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
     last_input_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_signal_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_source: Mapped[str | None] = mapped_column(String(20))
 
 
 class WorkSegment(Base):

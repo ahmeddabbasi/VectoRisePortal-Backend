@@ -23,6 +23,9 @@ class User(Base):
     last_active_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     presence_ack_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     presence_policy_version: Mapped[str | None] = mapped_column(String(20))
+    verified_notification_email: Mapped[str | None] = mapped_column(String(255))
+    notification_email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    notification_prefs: Mapped[str | None] = mapped_column(String(200), default="tasks,schedules,attendance,reviews,reports,system")
 
     employee: Mapped["Employee | None"] = relationship(back_populates="user")
     notifications: Mapped[list["Notification"]] = relationship(back_populates="user")

@@ -145,7 +145,8 @@ class WeeklyScheduleService:
         for day in working:
             start = self._clock(day["start_time"])
             end = self._clock(day["end_time"])
-            minutes += int((datetime.combine(date.min, end) - datetime.combine(date.min, start)).total_seconds() // 60)
+            span = int((datetime.combine(date.min, end) - datetime.combine(date.min, start)).total_seconds() // 60)
+            minutes += span if span > 0 else span + 24 * 60
         return f"{len(working)} days, {format_duration(minutes)}"
 
     def _day_payload(self, day: WeeklyScheduleDay) -> dict:
@@ -155,6 +156,7 @@ class WeeklyScheduleService:
             "is_working_day": day.is_working_day,
             "start_time": day.start_time.strftime("%H:%M") if day.start_time else None,
             "end_time": day.end_time.strftime("%H:%M") if day.end_time else None,
+            "overnight": bool(day.start_time and day.end_time and day.end_time <= day.start_time),
         }
 
     def _schedule_payload(self, row: WeeklySchedule | None, week_start: date, employee_id: int, editable: bool) -> dict:
@@ -234,10 +236,9 @@ class WeeklyScheduleService:
                 if start.minute % 5 or end.minute % 5:
                     errors.append({"work_date": work_date.isoformat(), "message": "Use a 5-minute time step."})
                     continue
-                if end <= start:
-                    errors.append({"work_date": work_date.isoformat(), "message": "The end must be after the start on the same day. Overnight shifts are not used."})
-                    continue
-                hours = (datetime.combine(date.min, end) - datetime.combine(date.min, start)).total_seconds() / 3600
+                overnight = end <= start
+                span = datetime.combine(date.min, end) - datetime.combine(date.min, start)
+                hours = (span.total_seconds() + (86400 if overnight else 0)) / 3600
                 if hours < minimum or hours > maximum:
                     errors.append({"work_date": work_date.isoformat(), "message": f"A shift must be between {minimum} and {maximum} hours."})
                     continue
@@ -670,6 +671,20 @@ class WeeklyScheduleService:
                 )
                 sent += 1
             self.db.add(SystemSetting(key=key, value="sent", description="Schedule reminder stamp"))
+        upcoming, _week_end = next_week_range(local.date())
+        if local > self._deadline(upcoming):
+            stamp = f"schedule_missed_admin_{upcoming.isoformat()}"
+            if not self.db.query(SystemSetting).filter(SystemSetting.key == stamp).first():
+                missing = self.missing()["employees"]
+                if missing:
+                    names = ", ".join(person["name"] for person in missing[:12])
+                    self.notifications.notify_admins(
+                        "Schedules missing",
+                        f"{len(missing)} employees have no schedule for the week of {upcoming.isoformat()}: {names}.",
+                        "schedule",
+                        "/admin/schedules",
+                    )
+                self.db.add(SystemSetting(key=stamp, value="sent", description="Admin notice for a missed weekly schedule"))
         return sent
 
     def can_read(self, user: User, employee_id: int) -> bool:

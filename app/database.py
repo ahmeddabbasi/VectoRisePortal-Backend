@@ -212,6 +212,17 @@ def migrate_schema():
     _add_column_if_missing("push_subscriptions", "platform VARCHAR(40)")
     _add_column_if_missing("users", "presence_ack_at TIMESTAMP")
     _add_column_if_missing("users", "presence_policy_version VARCHAR(20)")
+    if _db_url.startswith("sqlite"):
+        _add_column_if_missing("attendance_records", "late_checkout INTEGER NOT NULL DEFAULT 0")
+    else:
+        _add_column_if_missing("attendance_records", "late_checkout BOOLEAN NOT NULL DEFAULT FALSE")
+    _add_column_if_missing("attendance_records", "counted_minutes INTEGER")
+    _add_column_if_missing("attendance_records", "unverified_minutes INTEGER")
+    _add_column_if_missing("attendance_records", "review_status VARCHAR(20)")
+    _add_column_if_missing("presence_days", "last_source VARCHAR(20)")
+    _add_column_if_missing("users", "verified_notification_email VARCHAR(255)")
+    _add_column_if_missing("users", "notification_email_verified_at TIMESTAMP")
+    _add_column_if_missing("users", "notification_prefs VARCHAR(200)")
 
     if not _db_url.startswith("sqlite"):
         _ensure_postgres_indexes()

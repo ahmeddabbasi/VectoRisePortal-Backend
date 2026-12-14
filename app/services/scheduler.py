@@ -95,6 +95,9 @@ def _run_reminders() -> None:
     try:
         WeeklyScheduleService(db).send_due_reminders()
         db.commit()
+        from app.services.mailer import process_outbox
+
+        process_outbox(db)
     except Exception:
         db.rollback()
         logger.exception("Schedule reminders failed")

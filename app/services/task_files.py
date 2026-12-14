@@ -88,7 +88,12 @@ _INSTRUCTION_TYPES = {
     "pdf": "application/pdf",
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     "doc": "application/msword",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "png": "image/png",
+    "webp": "image/webp",
 }
+_FILE_HINT = "Use a PDF, DOC, DOCX, JPG, or PNG file"
 _RATE: dict[int, list[float]] = {}
 
 
@@ -103,10 +108,10 @@ def scan_upload(content: bytes, filename: str) -> None:
 def _safe_instruction_name(filename: str) -> tuple[str, str]:
     name = filename or ""
     if not name or name != name.strip() or "/" in name or "\\" in name or ".." in name or "\x00" in name:
-        raise HTTPException(status_code=400, detail="Choose a PDF, DOC, or DOCX file")
+        raise HTTPException(status_code=400, detail=_FILE_HINT)
     suffixes = [part.lower() for part in Path(name).suffixes]
-    if not suffixes or suffixes[-1] not in {".pdf", ".docx", ".doc"}:
-        raise HTTPException(status_code=400, detail="Instructions must be a PDF, DOC, or DOCX file")
+    if not suffixes or suffixes[-1] not in {".pdf", ".docx", ".doc", ".jpg", ".jpeg", ".png", ".webp"}:
+        raise HTTPException(status_code=400, detail=_FILE_HINT)
     risky = {".pdf", ".doc", ".docx", ".exe", ".js", ".html", ".svg", ".php", ".bat", ".cmd"}
     if any(part in risky for part in suffixes[:-1]):
         raise HTTPException(status_code=400, detail="That file name is not allowed")
@@ -131,6 +136,45 @@ async def _read_capped(upload: UploadFile, limit: int) -> bytes:
     return b"".join(chunks)
 
 
+def _clean_image(content: bytes, extension: str) -> bytes:
+    from io import BytesIO
+
+    from PIL import Image, ImageOps
+
+    expected = {
+        "jpg": b"\xff\xd8\xff",
+        "jpeg": b"\xff\xd8\xff",
+        "png": b"\x89PNG\r\n\x1a\n",
+    }
+    if extension == "webp":
+        if not (len(content) >= 12 and content.startswith(b"RIFF") and content[8:12] == b"WEBP"):
+            raise HTTPException(status_code=400, detail="That image does not match its type")
+    elif not content.startswith(expected[extension]):
+        raise HTTPException(status_code=400, detail="That image does not match its type")
+    try:
+        Image.MAX_IMAGE_PIXELS = 20_000_000
+        with Image.open(BytesIO(content)) as image:
+            image.verify()
+        with Image.open(BytesIO(content)) as image:
+            if image.width > 8000 or image.height > 8000 or image.width * image.height > 20_000_000:
+                raise HTTPException(status_code=400, detail="That image is too large to store")
+            clean = ImageOps.exif_transpose(image)
+            if clean.mode not in {"RGB", "L"}:
+                clean = clean.convert("RGB")
+            buffer = BytesIO()
+            if extension == "png":
+                clean.save(buffer, format="PNG")
+            elif extension == "webp":
+                clean.save(buffer, format="WEBP", quality=85)
+            else:
+                clean.save(buffer, format="JPEG", quality=85)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="That image could not be read") from exc
+    return buffer.getvalue()
+
+
 def _instruction_kind(content: bytes, extension: str) -> None:
     if extension == "pdf":
         if not content.startswith(b"%PDF-"):
@@ -139,6 +183,9 @@ def _instruction_kind(content: bytes, extension: str) -> None:
     if extension == "doc":
         if not content.startswith(b"\xd0\xcf\x11\xe0"):
             raise HTTPException(status_code=400, detail="That DOC file does not match its type")
+        return
+    if extension in {"jpg", "jpeg", "png", "webp"}:
+        _clean_image(content, extension)
         return
     if not content.startswith(b"PK\x03\x04"):
         raise HTTPException(status_code=400, detail="That DOCX file does not match its type")
@@ -175,11 +222,14 @@ async def read_submission_upload(task_id: int, upload: UploadFile, db: Session |
 async def read_instruction_upload(task_id: int, upload: UploadFile, db: Session | None = None) -> dict:
     declared = (upload.content_type or "").split(";", 1)[0].strip().lower()
     if declared and declared not in set(_INSTRUCTION_TYPES.values()) | {"application/octet-stream"}:
-        raise HTTPException(status_code=400, detail="Instructions must be a PDF, DOC, or DOCX file")
+        raise HTTPException(status_code=400, detail=_FILE_HINT)
     original, extension = _safe_instruction_name(upload.filename or "")
     limit, _count = document_limits(db)
     content = await _read_capped(upload, limit)
-    _instruction_kind(content, extension)
+    if extension in {"jpg", "jpeg", "png", "webp"}:
+        content = _clean_image(content, extension)
+    else:
+        _instruction_kind(content, extension)
     scan_upload(content, original)
     return {
         "content": content,

@@ -12,8 +12,9 @@ from app.models.work_presence import PresenceDay, WorkSegment
 from app.services.settings_service import SettingsService
 
 TRACKING_NOTICE = (
-    "While the portal is open, it records whether you are active, idle, or away from the tab. "
-    "It does not read what you type, and it does not take screenshots."
+    "While you are checked in, the portal records whether you are active, idle, or away. "
+    "On Chrome and Edge it can use system activity detection, which does not read what you type "
+    "and does not take screenshots. Keep this tab open while you are checked in."
 )
 PRESENCE_POLICY_VERSION = "1"
 
@@ -52,15 +53,25 @@ class PresenceService:
     def on_check_out(self, employee: Employee, record: AttendanceRecord, now: datetime | None = None) -> None:
         self._close_open(employee.id, record.work_date, as_utc(now or now_utc()))
 
-    def heartbeat(self, employee: Employee, activity: bool, now: datetime | None = None) -> dict:
+    def heartbeat(
+        self,
+        employee: Employee,
+        activity: bool,
+        now: datetime | None = None,
+        source: str = "portal",
+        screen: str = "unknown",
+    ) -> dict:
         now = as_utc(now or now_utc())
-        record = self._open_record(employee.id, today_pkt())
+        record = self._any_open(employee.id)
         if record:
             state = self._day(employee.id, record.work_date)
             if state.last_input_at is None:
                 state.last_input_at = record.check_in_at
             state.last_signal_at = now
-            if activity:
+            state.last_source = source if source in {"system", "portal", "unverified"} else "portal"
+            if state.last_source == "system" and screen == "locked":
+                state.last_input_at = now - self.idle_after()
+            elif state.last_source != "unverified" and activity:
                 state.last_input_at = now
             self._reconcile(employee, record, state, now)
         return self.snapshot(employee, now)
@@ -97,8 +108,8 @@ class PresenceService:
 
     def snapshot(self, employee: Employee, now: datetime | None = None, user: User | None = None) -> dict:
         now = as_utc(now or now_utc())
-        work_date = today_pkt()
-        record = self._record(employee.id, work_date)
+        record = self._any_open(employee.id) or self._record(employee.id, today_pkt())
+        work_date = record.work_date if record else today_pkt()
         checked_in = bool(record and record.check_in_at and not record.check_out_at)
         if checked_in:
             state = self._day(employee.id, work_date)
@@ -129,6 +140,9 @@ class PresenceService:
             "idle_seconds": totals["idle"],
             "break_seconds": totals["break"],
             "no_signal_seconds": totals["no_signal"],
+            "unverified_seconds": totals["unverified"],
+            "unverified_cap_seconds": self.settings.get_int("unverified_work_cap_minutes", 240) * 60,
+            "activity_source": (self._day(employee.id, work_date).last_source if checked_in else None),
             "break_allowance_seconds": cap,
             "break_remaining_seconds": remaining,
             "scheduled_seconds": scheduled,
@@ -139,7 +153,7 @@ class PresenceService:
 
     def totals(self, employee_id: int, work_date, now: datetime | None = None) -> dict[str, int]:
         now = as_utc(now or now_utc())
-        totals = {"work": 0, "idle": 0, "break": 0, "no_signal": 0}
+        totals = {"work": 0, "idle": 0, "break": 0, "no_signal": 0, "unverified": 0}
         for segment in self.db.query(WorkSegment).filter(WorkSegment.employee_id == employee_id, WorkSegment.work_date == work_date):
             if segment.kind not in totals:
                 continue
@@ -183,8 +197,13 @@ class PresenceService:
             return "break", as_utc(open_segment.started_at)
         last_signal = as_utc(state.last_signal_at) if state.last_signal_at else None
         last_input = as_utc(state.last_input_at or record.check_in_at)
+        source = state.last_source or "portal"
         if last_signal and now - last_signal > self.signal_gap():
             return "no_signal", last_signal
+        if source == "unverified":
+            if open_segment and open_segment.kind == "unverified":
+                return "unverified", as_utc(open_segment.started_at)
+            return "unverified", now
         if now - last_input >= self.idle_after():
             return "idle", last_input
         if open_segment and open_segment.kind == "work":
@@ -236,10 +255,22 @@ class PresenceService:
     def _require_open(self, employee_id: int) -> AttendanceRecord:
         from fastapi import HTTPException
 
-        record = self._open_record(employee_id, today_pkt())
+        record = self._any_open(employee_id)
         if not record:
             raise HTTPException(status_code=403, detail="Start break only after check-in")
         return record
+
+    def _any_open(self, employee_id: int) -> AttendanceRecord | None:
+        return (
+            self.db.query(AttendanceRecord)
+            .filter(
+                AttendanceRecord.employee_id == employee_id,
+                AttendanceRecord.check_in_at.isnot(None),
+                AttendanceRecord.check_out_at.is_(None),
+            )
+            .order_by(AttendanceRecord.work_date.desc(), AttendanceRecord.id.desc())
+            .first()
+        )
 
     def _open_record(self, employee_id: int, work_date) -> AttendanceRecord | None:
         record = self._record(employee_id, work_date)

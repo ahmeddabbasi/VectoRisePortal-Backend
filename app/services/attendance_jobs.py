@@ -57,7 +57,15 @@ class AttendanceJobService:
             if not day.is_working_day:
                 skipped.append(employee.id)
                 continue
+            attendance = AttendanceService(self.db)
+            open_record = attendance.open_check_in(employee.id)
+            if open_record and attendance.shift_still_running(open_record):
+                skipped.append(employee.id)
+                continue
             if record and record.check_in_at and not record.check_out_at:
+                if attendance.shift_still_running(record):
+                    skipped.append(employee.id)
+                    continue
                 result = self.exceptions.create(
                     employee.id,
                     ExceptionType.MISSING_CHECK_OUT,
@@ -76,7 +84,7 @@ class AttendanceJobService:
                 skipped.append(employee.id)
                 continue
             if not record:
-                record = AttendanceService(self.db).get_or_create_record(employee.id, work_date)
+                record = attendance.get_or_create_record(employee.id, work_date)
             status = AttendanceStatus.ABSENT if policy == "absent" else AttendanceStatus.INCOMPLETE
             record.status = status
             record.weekly_schedule_id = day.schedule_id

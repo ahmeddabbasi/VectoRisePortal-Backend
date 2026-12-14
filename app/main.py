@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.api.account_routes import router as account_router
 from app.api.admin_routes import router as admin_router
 from app.api.auth_routes import router as auth_router
 from app.api.chat_routes import router as chat_router
@@ -125,6 +126,7 @@ async def security_headers(request, call_next):
     return response
 
 
+app.include_router(account_router)
 app.include_router(auth_router)
 app.include_router(admin_router)
 app.include_router(employee_router)

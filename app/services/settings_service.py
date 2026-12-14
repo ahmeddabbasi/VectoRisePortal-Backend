@@ -104,6 +104,12 @@ DEFAULT_SETTINGS = {
     "idle_signal_gap_seconds": ("180", "Seconds without a heartbeat before the state is no signal"),
 
     "manual_break_minutes": ("25", "Manual break allowance per Pakistan day"),
+    "late_checkout_threshold_minutes": ("60", "Minutes after the shift end before a check-out is late"),
+    "overtime_cap_minutes": ("120", "Minutes after the shift end that still count as work"),
+    "open_shift_buffer_minutes": ("120", "Extra minutes after the shift end before a missing check-out is raised"),
+    "waive_late_checkout_within_cap": ("true", "Do not deduct when the check-out is inside the overtime cap"),
+    "late_checkout_penalty": ("5", "Points deducted for a late check-out outside the overtime cap"),
+    "unverified_work_cap_minutes": ("240", "Unverified background time that still counts as work each day"),
 
 }
 

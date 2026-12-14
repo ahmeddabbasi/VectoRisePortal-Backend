@@ -14,7 +14,7 @@ from app.services.audit import AuditService
 from app.services.exceptions import ExceptionService
 from app.services.notifications import NotificationService
 from app.services.settings_service import SettingsService
-from app.core.time import as_utc, as_utc_iso, format_clock, format_duration, now_utc, pkt_wall, schedule_wall, today_pkt
+from app.core.time import as_utc, as_utc_iso, format_clock, format_duration, format_pkt, now_utc, pkt_wall, schedule_wall, shift_bounds, today_pkt
 
 
 class AttendanceService:
@@ -191,18 +191,33 @@ class AttendanceService:
         self.db.flush()
         return record
 
-    def previous_open_checkout(self, employee_id: int, work_date: date) -> AttendanceRecord | None:
+    def open_check_in(self, employee_id: int) -> AttendanceRecord | None:
         return (
             self.db.query(AttendanceRecord)
             .filter(
                 AttendanceRecord.employee_id == employee_id,
-                AttendanceRecord.work_date < work_date,
                 AttendanceRecord.check_in_at.isnot(None),
                 AttendanceRecord.check_out_at.is_(None),
             )
-            .order_by(AttendanceRecord.work_date.desc())
+            .order_by(AttendanceRecord.work_date.desc(), AttendanceRecord.id.desc())
             .first()
         )
+
+    def previous_open_checkout(self, employee_id: int, work_date: date) -> AttendanceRecord | None:
+        record = self.open_check_in(employee_id)
+        if record and record.work_date < work_date:
+            return record
+        return None
+
+    def shift_still_running(self, record: AttendanceRecord, now: datetime | None = None) -> bool:
+        if not record.check_in_at or record.check_out_at or not record.scheduled_end_time:
+            return False
+        start = self._parse_time(record.scheduled_start_time or record.scheduled_end_time)
+        end = self._parse_time(record.scheduled_end_time)
+        _start_at, end_at, _minutes, _overnight = shift_bounds(record.work_date, start, end)
+        grace = record.grace_minutes if record.grace_minutes is not None else self.settings.get_int("check_out_grace_minutes", 15)
+        buffer = self.settings.get_int("open_shift_buffer_minutes", 120)
+        return pkt_wall(now or now_utc()) < end_at + timedelta(minutes=grace + buffer)
 
     def check_in(self, employee: Employee, user: User | None = None) -> dict:
         now = now_utc()
@@ -211,9 +226,9 @@ class AttendanceService:
         if previous:
             raise_violation(
                 self.db,
-                "CHECKOUT_MISSING_PREVIOUS_DAY",
+                "CHECKOUT_REQUIRED_FIRST",
                 status_code=403,
-                message=f"Check-in is paused because {previous.work_date.isoformat()} has no check-out. An admin can record it on Attendance.",
+                message=f"You have an open check-in from {format_pkt(previous.check_in_at)}. Please check out first.",
             )
         record = self._get_record(employee.id, work_date, for_update=True)
         if record and record.check_in_at:
@@ -236,8 +251,7 @@ class AttendanceService:
             record = self._get_record(employee.id, work_date, for_update=True) or record
 
         grace = self.settings.get_int("check_in_grace_minutes", 15)
-        start = datetime.combine(work_date, decision["start"])
-        end = datetime.combine(work_date, decision["end"])
+        start, end, _span, _overnight = shift_bounds(work_date, decision["start"], decision["end"])
         arrived = pkt_wall(now)
         opens = start - timedelta(minutes=self.settings.get_int("early_check_in_minutes", 60))
         if decision.get("early_window") and arrived < opens:
@@ -316,25 +330,23 @@ class AttendanceService:
 
     def check_out(self, employee: Employee, user: User | None = None) -> dict:
         now = now_utc()
-        work_date = today_pkt()
-        record = self._get_record(employee.id, work_date, for_update=True)
+        record = self.open_check_in(employee.id)
+        if record:
+            record = self._get_record(employee.id, record.work_date, for_update=True) or record
         if not record or not record.check_in_at:
-            decision = self._expectation(employee.id, work_date)
-            if decision.get("block"):
-                raise_violation(self.db, decision["block"], status_code=403)
             raise_violation(self.db, "must_check_in_first", status_code=400)
         if record.check_out_at:
             raise_violation(self.db, "already_checked_out", status_code=400)
 
         grace = record.grace_minutes if record.grace_minutes is not None else self.settings.get_int("check_out_grace_minutes", 15)
-        if record.scheduled_end_time:
-            end = datetime.combine(work_date, self._parse_time(record.scheduled_end_time))
-        else:
-            end = schedule_wall(record.scheduled_end) if record.scheduled_end else datetime.combine(work_date, self._parse_time(self.settings.get("default_end_time", "17:00")))
+        start_clock = self._parse_time(record.scheduled_start_time or self.settings.get("default_start_time", "09:00"))
+        end_clock = self._parse_time(record.scheduled_end_time or self.settings.get("default_end_time", "17:00"))
+        _start_at, end, _span, overnight = shift_bounds(record.work_date, start_clock, end_clock)
         left = pkt_wall(now)
         notice = None
         record.minutes_short = None
         record.overtime_minutes = None
+        record.late_checkout = False
         if left < end - timedelta(minutes=grace):
             checkout_status = AttendanceStatus.EARLY
             record.minutes_short = int((end - left).total_seconds() // 60)
@@ -344,10 +356,42 @@ class AttendanceService:
             if left > end:
                 record.overtime_minutes = int((left - end).total_seconds() // 60)
 
+        threshold = self.settings.get_int("late_checkout_threshold_minutes", 60)
+        cap = self.settings.get_int("overtime_cap_minutes", 120)
+        forgotten = left.date() > end.date()
+        record.late_checkout = bool(forgotten or left > end + timedelta(minutes=threshold))
+        arrived = pkt_wall(record.check_in_at)
+        actual = int((left - arrived).total_seconds() // 60) if left > arrived else 0
+        if record.late_checkout:
+            counted_end = min(left, end + timedelta(minutes=cap))
+            counted = int((counted_end - arrived).total_seconds() // 60) if counted_end > arrived else 0
+            record.counted_minutes = max(0, counted)
+            record.unverified_minutes = max(0, actual - record.counted_minutes)
+            record.review_status = "pending" if record.unverified_minutes else "accepted"
+            record.total_minutes = record.counted_minutes
+            self.exceptions.create(
+                employee.id,
+                ExceptionType.LATE_CHECK_OUT,
+                "Late check-out",
+                f"Checked out at {format_pkt(now)}. The shift ended at {format_clock(end.time())} PKT{' +1 day' if overnight else ''}.",
+                "attendance_record",
+                record.id,
+                notify_admins=False,
+            )
+            self.notifications.notify_admins(
+                "Late check-out",
+                f"{employee.name} checked out at {format_pkt(now)}. Scheduled end {format_clock(end.time())} PKT{' +1 day' if overnight else ''}.",
+                "attendance",
+                "/admin/attendance",
+            )
+        else:
+            record.counted_minutes = actual
+            record.unverified_minutes = 0
+            record.review_status = None
+            record.total_minutes = actual
+
         record.check_out_at = now
-        record.check_out_status = checkout_status
-        if record.check_in_at:
-            record.total_minutes = int((as_utc(now) - as_utc(record.check_in_at)).total_seconds() // 60)
+        record.check_out_status = "late_checkout" if record.late_checkout else checkout_status
 
         open_session = (
             self.db.query(TimeSession)
@@ -413,9 +457,37 @@ class AttendanceService:
         }, reason)
         return record
 
+    def review_extra(self, record_id: int, admin: User, action: str, reason: str, minutes: int | None = None) -> AttendanceRecord:
+        if action not in {"accept", "adjust", "reject"}:
+            raise HTTPException(status_code=400, detail="Choose accept, adjust, or reject")
+        if not reason or not reason.strip():
+            raise HTTPException(status_code=400, detail="A reason is required")
+        record = self.db.get(AttendanceRecord, record_id)
+        if not record:
+            raise HTTPException(status_code=404, detail="Attendance record not found")
+        previous = {"review_status": record.review_status, "counted_minutes": record.counted_minutes, "unverified_minutes": record.unverified_minutes}
+        if action == "accept":
+            record.total_minutes = (record.counted_minutes or 0) + (record.unverified_minutes or 0)
+            record.counted_minutes = record.total_minutes
+            record.unverified_minutes = 0
+            record.review_status = "accepted"
+        elif action == "reject":
+            record.review_status = "rejected"
+        else:
+            if minutes is None or minutes < 0:
+                raise HTTPException(status_code=400, detail="Enter the minutes to count")
+            record.counted_minutes = minutes
+            record.total_minutes = minutes
+            record.unverified_minutes = 0
+            record.review_status = "adjusted"
+        self.audit.log("late_checkout_reviewed", admin, "attendance_record", record.id, previous, {"action": action, "review_status": record.review_status, "counted_minutes": record.counted_minutes}, reason.strip())
+        self.db.flush()
+        return record
+
     def _status_after_checkout(self, record: AttendanceRecord) -> str:
+        start_clock = (record.scheduled_start_time or self.settings.get("default_start_time", "09:00"))[:5]
         end_clock = (record.scheduled_end_time or self.settings.get("default_end_time", "17:00"))[:5]
-        end = datetime.combine(record.work_date, self._parse_time(end_clock))
+        _start_at, end, _span, _overnight = shift_bounds(record.work_date, self._parse_time(start_clock), self._parse_time(end_clock))
         left = pkt_wall(record.check_out_at)
         grace = record.grace_minutes if record.grace_minutes is not None else self.settings.get_int("check_out_grace_minutes", 15)
         record.minutes_short = None

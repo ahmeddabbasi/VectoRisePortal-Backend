@@ -21,6 +21,8 @@ class HeartbeatIn(BaseModel):
     model_config = ConfigDict(extra="ignore")
     activity: bool = False
     visibility: str = "visible"
+    source: str = "portal"
+    screen: str = "unknown"
 
 
 def _employee(user: User, db: Session) -> Employee:
@@ -35,7 +37,7 @@ def _employee(user: User, db: Session) -> Employee:
 @router.post("/api/employee/presence/heartbeat")
 def heartbeat(payload: HeartbeatIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     employee = _employee(user, db)
-    snapshot = PresenceService(db).heartbeat(employee, bool(payload.activity))
+    snapshot = PresenceService(db).heartbeat(employee, bool(payload.activity), source=payload.source, screen=payload.screen)
     from app.services.presence import presence_acknowledged
 
     snapshot["acknowledged"] = presence_acknowledged(user)

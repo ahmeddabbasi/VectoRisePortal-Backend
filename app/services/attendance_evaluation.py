@@ -26,7 +26,9 @@ def _minutes_between(start: str | None, end: str | None) -> int:
     start_at = datetime.combine(date.min, start_clock)
     end_at = datetime.combine(date.min, end_clock)
     minutes = int((end_at - start_at).total_seconds() // 60)
-    return minutes if minutes > 0 else 0
+    if minutes <= 0:
+        minutes += 24 * 60
+    return minutes
 
 
 def classify(record) -> str:

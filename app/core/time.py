@@ -119,6 +119,15 @@ def format_pkt(value: datetime | None) -> str:
     return f"{local.day} {month} {local.year}, {hour}:{local.minute:02d} {suffix} PKT"
 
 
+def shift_bounds(work_date: date, start: time, end: time) -> tuple[datetime, datetime, int, bool]:
+    """Naive Pakistan wall clocks. An end at or before the start finishes the next calendar day."""
+    start_at = datetime.combine(work_date, start)
+    overnight = (end.hour, end.minute) <= (start.hour, start.minute)
+    end_at = datetime.combine(work_date + timedelta(days=1 if overnight else 0), end)
+    minutes = max(0, int((end_at - start_at).total_seconds() // 60))
+    return start_at, end_at, minutes, overnight
+
+
 def missed_daily_run(now: datetime, last_pkt_date: date | None, hour: int, minute: int) -> date | None:
     """PKT date to record after a due run, or None when today's slot is not due yet."""
     local = to_pkt(now)
