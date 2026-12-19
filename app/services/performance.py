@@ -50,7 +50,9 @@ class PerformanceService:
         if not tasks:
             return 0.0, {"assigned": 0, "completed": 0, "overdue": 0}
         completed = sum(1 for t in tasks if t.status == TaskStatus.COMPLETED)
-        overdue = sum(1 for t in tasks if t.status == TaskStatus.OVERDUE)
+        from app.services.task_lateness import is_overdue
+
+        overdue = sum(1 for t in tasks if is_overdue(t))
         completion_rate = (completed / len(tasks)) * 100
         deadline_score = max(0, completion_rate - (overdue / len(tasks) * 20))
         return round(completion_rate, 2), {

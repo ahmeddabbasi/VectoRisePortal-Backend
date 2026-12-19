@@ -413,6 +413,9 @@ class TaskUpdate(BaseModel):
     status: str | None = None
     progress: int | None = Field(default=None, ge=0, le=100)
     notes: str | None = None
+    delay_reason: str | None = None
+    version: int | None = None
+    assigned_employee_id: int | None = None
 
     @field_validator("title")
     @classmethod
@@ -463,6 +466,13 @@ class TaskOut(BaseModel):
     created_at: datetime
     completed_at: datetime | None = None
     checklist_items: list[ChecklistItemOut] = []
+    overdue: bool = False
+    completed_late: bool = False
+    late_label: str | None = None
+    display_status: str | None = None
+    delay_reason: str | None = None
+    version: int = 1
+    edited_at: datetime | None = None
 
 
 class ExceptionOut(BaseModel):
@@ -564,8 +574,32 @@ class HREvaluationIn(BaseModel):
     score: float = Field(ge=0, le=100)
     comments: str | None = None
     evidence: str | None = None
+    strengths: str | None = None
+    improvements: str | None = None
+    goals: str | None = None
+    private_notes: str | None = None
+    criteria: list[dict] | None = None
 
-    @field_validator("comments", "evidence")
+    @field_validator("comments", "evidence", "strengths", "improvements", "goals", "private_notes")
+    @classmethod
+    def clean_notes(cls, value: str | None) -> str | None:
+        return optional_text(value, max_length=4000)
+
+
+class HREvaluationUpdate(BaseModel):
+    period_start: date | None = None
+    period_end: date | None = None
+    score: float | None = Field(default=None, ge=0, le=100)
+    comments: str | None = None
+    evidence: str | None = None
+    strengths: str | None = None
+    improvements: str | None = None
+    goals: str | None = None
+    private_notes: str | None = None
+    criteria: list[dict] | None = None
+    version: int | None = None
+
+    @field_validator("comments", "evidence", "strengths", "improvements", "goals", "private_notes")
     @classmethod
     def clean_notes(cls, value: str | None) -> str | None:
         return optional_text(value, max_length=4000)

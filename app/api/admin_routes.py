@@ -283,21 +283,10 @@ def audit_logs(limit: int = Query(100, le=500), db: Session = Depends(get_db), _
 @router.post("/evaluations")
 def create_evaluation(payload: HREvaluationIn, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
     from app.models.hr_evaluation import HREvaluation
-    evaluation = HREvaluation(
-        employee_id=payload.employee_id,
-        evaluator_id=admin.id,
-        period_start=payload.period_start,
-        period_end=payload.period_end,
-        score=payload.score,
-        comments=payload.comments,
-        evidence=payload.evidence,
-    )
-    db.add(evaluation)
-    db.flush()
-    AuditService(db).log("hr_evaluation_created", admin, "hr_evaluation", payload.employee_id, None, {"score": payload.score})
-    from app.services.activity_log import ActivityLogService
+    from app.services.evaluations import create_evaluation as save_evaluation
 
-    ActivityLogService(db).performance_review(admin, evaluation)
+    evaluation = save_evaluation(db, admin, payload)
+    AuditService(db).log("hr_evaluation_created", admin, "hr_evaluation", payload.employee_id, None, {"score": payload.score})
     db.commit()
     return {"status": "ok", "id": evaluation.id}
 

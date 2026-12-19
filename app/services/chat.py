@@ -161,6 +161,26 @@ class ChatService:
             if employee_ids
             else {}
         )
+        from app.models.chat_attachment import ChatAttachment
+
+        files = (
+            self.db.query(ChatAttachment)
+            .filter(ChatAttachment.message_id.in_([m.id for m in rows] or [0]), ChatAttachment.deleted_at.is_(None))
+            .all()
+        )
+        by_message: dict[int, list] = {}
+        for item in files:
+            by_message.setdefault(item.message_id, []).append(
+                {
+                    "id": item.id,
+                    "name": item.original_name,
+                    "size_bytes": item.size_bytes,
+                    "content_type": item.content_type,
+                    "image": item.content_type.startswith("image/"),
+                    "uploaded_at": item.created_at.isoformat(),
+                    "download_path": f"/api/media/chat/{item.id}",
+                }
+            )
         return [
             {
                 "id": m.id,
@@ -168,9 +188,13 @@ class ChatService:
                 "sender_name": employees.get(users[m.sender_id].employee_id)
                 if m.sender_id in users and users[m.sender_id].employee_id
                 else (users[m.sender_id].email if m.sender_id in users else "Unknown"),
-                "body": m.body,
+                "body": "Message deleted" if m.deleted_at else m.body,
                 "created_at": m.created_at.isoformat(),
+                "edited": bool(m.edited_at) and not m.deleted_at,
+                "deleted": bool(m.deleted_at),
+                "version": int(m.version or 1),
                 "is_mine": m.sender_id == user_id,
+                "attachments": [] if m.deleted_at else by_message.get(m.id, []),
             }
             for m in rows
         ]
@@ -183,20 +207,92 @@ class ChatService:
         local = (user.email or "Someone").split("@", 1)[0].replace(".", " ").replace("_", " ").strip()
         return " ".join(local.split()).title()[:80] or "Someone"
 
-    def send_message(self, conversation_id: int, sender: User, body: str) -> ChatMessage:
+    def send_message(self, conversation_id: int, sender: User, body: str, has_attachment: bool = False) -> ChatMessage:
         self._ensure_member(conversation_id, sender.id)
-        msg = ChatMessage(conversation_id=conversation_id, sender_id=sender.id, body=body.strip())
+        text = (body or "").strip()
+        if not text and not has_attachment:
+            raise HTTPException(status_code=400, detail="Write a message or attach a file")
+        msg = ChatMessage(conversation_id=conversation_id, sender_id=sender.id, body=text or "Sent an attachment")
         self.db.add(msg)
+        self.db.flush()
         conv = self.db.get(ChatConversation, conversation_id)
         if conv:
             conv.updated_at = now_utc()
-        self._notify_recipients(conversation_id, sender)
+        self._notify_recipients(conversation_id, sender, has_attachment)
         return msg
 
-    def _notify_recipients(self, conversation_id: int, sender: User) -> None:
+    def message_payload(self, msg: ChatMessage, viewer_id: int) -> dict:
+        return {
+            "id": msg.id,
+            "sender_id": msg.sender_id,
+            "body": "Message deleted" if msg.deleted_at else msg.body,
+            "created_at": msg.created_at.isoformat(),
+            "edited": bool(msg.edited_at) and not msg.deleted_at,
+            "deleted": bool(msg.deleted_at),
+            "version": int(msg.version or 1),
+            "is_mine": msg.sender_id == viewer_id,
+            "attachments": [],
+        }
+
+    def _within_window(self, msg: ChatMessage) -> bool:
+        from app.services.settings_service import SettingsService
+
+        minutes = SettingsService(self.db).get_int("chat_edit_window_minutes", 15)
+        created = msg.created_at
+        if created.tzinfo is None:
+            from datetime import timezone
+
+            created = created.replace(tzinfo=timezone.utc)
+        return (now_utc() - created).total_seconds() <= minutes * 60
+
+    def edit_message(self, message_id: int, user: User, body: str, version: int | None = None) -> ChatMessage:
+        from app.services.revisions import bump_version, record_revision
+
+        msg = self.db.get(ChatMessage, message_id)
+        if not msg or msg.deleted_at:
+            raise HTTPException(status_code=404, detail="Message not found")
+        self._ensure_member(msg.conversation_id, user.id)
+        if msg.sender_id != user.id:
+            raise HTTPException(status_code=403, detail="You can only edit your own message")
+        if not self._within_window(msg):
+            raise HTTPException(status_code=403, detail="That message can no longer be edited")
+        text = (body or "").strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="Write a message")
+        before = {"body": msg.body}
+        bump_version(msg, version)
+        msg.body = text
+        msg.edited_at = now_utc()
+        record_revision(self.db, user, "chat_message", msg.id, msg.version, before, {"body": msg.body})
+        return msg
+
+    def delete_message(self, message_id: int, user: User) -> ChatMessage:
+        from app.models.enums import UserRole
+        from app.services.revisions import record_revision
+
+        msg = self.db.get(ChatMessage, message_id)
+        if not msg or msg.deleted_at:
+            raise HTTPException(status_code=404, detail="Message not found")
+        self._ensure_member(msg.conversation_id, user.id)
+        admin = user.role == UserRole.ADMIN or str(user.role) == "admin"
+        if msg.sender_id != user.id and not admin:
+            raise HTTPException(status_code=403, detail="You can only delete your own message")
+        if msg.sender_id == user.id and not admin and not self._within_window(msg):
+            raise HTTPException(status_code=403, detail="That message can no longer be deleted")
+        before = {"body": msg.body, "deleted": False}
+        msg.deleted_at = now_utc()
+        msg.version = int(msg.version or 1) + 1
+        record_revision(self.db, user, "chat_message", msg.id, msg.version, before, {"body": msg.body, "deleted": True})
+        return msg
+
+    def _notify_recipients(self, conversation_id: int, sender: User, has_attachment: bool = False) -> None:
         name = self.display_name(sender)
         title = f"Message from {name}"[:255]
-        message = f"You received a message from {name}. Please open your portal."
+        message = (
+            f"{name} sent an attachment. Please open your portal."
+            if has_attachment
+            else f"You received a message from {name}. Please open your portal."
+        )
         notes = NotificationService(self.db)
         for user_id in self._participant_ids(conversation_id):
             if user_id == sender.id:

@@ -227,6 +227,27 @@ def migrate_schema():
     _add_column_if_missing("users", "verified_notification_email VARCHAR(255)")
     _add_column_if_missing("users", "notification_email_verified_at TIMESTAMP")
     _add_column_if_missing("users", "notification_prefs VARCHAR(200)")
+    _add_column_if_missing("hr_evaluations", "strengths TEXT")
+    _add_column_if_missing("hr_evaluations", "improvements TEXT")
+    _add_column_if_missing("hr_evaluations", "goals TEXT")
+    _add_column_if_missing("hr_evaluations", "criteria_json TEXT")
+    _add_column_if_missing("hr_evaluations", "private_notes TEXT")
+    _add_column_if_missing("hr_evaluations", "viewed_at TIMESTAMP")
+    _add_column_if_missing("hr_evaluations", "notified_at TIMESTAMP")
+    _add_column_if_missing("hr_evaluations", "updated_at TIMESTAMP")
+    _add_column_if_missing("hr_evaluations", "version INTEGER NOT NULL DEFAULT 1")
+    if _db_url.startswith("sqlite"):
+        _add_column_if_missing("tasks", "completed_late INTEGER NOT NULL DEFAULT 0")
+    else:
+        _add_column_if_missing("tasks", "completed_late BOOLEAN NOT NULL DEFAULT FALSE")
+    _add_column_if_missing("tasks", "due_date_at_completion DATE")
+    _add_column_if_missing("tasks", "delay_reason TEXT")
+    _add_column_if_missing("tasks", "version INTEGER NOT NULL DEFAULT 1")
+    _add_column_if_missing("tasks", "edited_at TIMESTAMP")
+    _add_column_if_missing("tasks", "edited_by_id INTEGER")
+    _add_column_if_missing("chat_messages", "edited_at TIMESTAMP")
+    _add_column_if_missing("chat_messages", "deleted_at TIMESTAMP")
+    _add_column_if_missing("chat_messages", "version INTEGER NOT NULL DEFAULT 1")
 
     if not _db_url.startswith("sqlite"):
         _ensure_postgres_indexes()

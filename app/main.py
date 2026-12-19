@@ -19,6 +19,7 @@ from app.api.team_routes import router as team_router
 from app.api.attendance_routes import router as attendance_router
 from app.api.oversight_routes import router as oversight_router
 from app.api.project_routes import router as project_router
+from app.api.evaluation_routes import router as evaluation_router
 from app.api.presence_routes import router as presence_router
 from app.api.push_routes import router as push_router
 from app.api.weekly_routes import admin_router as weekly_admin_router
@@ -110,13 +111,16 @@ app = FastAPI(
     redoc_url="/redoc" if not settings.is_production else None,
 )
 
+from app.core.idempotency import IdempotencyMiddleware
+
+app.add_middleware(IdempotencyMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
     allow_origin_regex=r"https://vecto-rise-portal-frontend[a-z0-9-]*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "If-Match"],
     expose_headers=["Content-Disposition", "X-Report-Failures"],
 )
 
@@ -148,6 +152,7 @@ app.include_router(team_router)
 app.include_router(oversight_router)
 app.include_router(attendance_router)
 app.include_router(project_router)
+app.include_router(evaluation_router)
 app.include_router(presence_router)
 app.include_router(push_router)
 app.include_router(weekly_employee_router)

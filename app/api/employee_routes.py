@@ -101,9 +101,10 @@ def employee_dashboard(user: User = Depends(require_employee), db: Session = Dep
         "checkout_block": _checkout_block(attendance_svc, employee.id, today),
         "presence": _presence_snapshot(db, employee, user),
         "tasks": task_summary,
-        "tasks_today": [TaskOut.model_validate(task) for task in tasks_today],
+        "tasks_today": [TaskService(db).present(task) for task in tasks_today],
         "schedule_submitted": len(schedules) > 0,
         "notifications": [NotificationOut.model_validate(n) for n in notifications],
+        "latest_evaluation": __import__("app.services.evaluations", fromlist=["latest_for_employee"]).latest_for_employee(db, employee.id),
         "weekly_tasks_completed": task_summary["completed"],
     }
     db.commit()
@@ -220,13 +221,7 @@ def schedule_change(payload: ScheduleChangeIn, user: User = Depends(require_empl
 def my_tasks(user: User = Depends(require_employee), db: Session = Depends(get_db)):
     employee = _require_employee_record(user, db)
     tasks = TaskService(db).list_tasks(employee.id)
-    result = []
-    for task in tasks:
-        out = TaskOut.model_validate(task)
-        items = sorted(task.checklist_items, key=lambda i: i.sort_order)
-        out.checklist_items = [ChecklistItemOut.model_validate(i) for i in items]
-        result.append(out)
-    return result
+    return [TaskService(db).present(task) for task in tasks]
 
 
 @router.post("/tasks", response_model=TaskOut)
@@ -235,7 +230,7 @@ def create_my_task(payload: EmployeeTaskCreate, user: User = Depends(require_emp
     task = TaskService(db).create_employee_task(employee.id, user, payload.model_dump())
     db.commit()
     db.refresh(task)
-    return TaskOut.model_validate(task)
+    return TaskService(db).present(task)
 
 
 @router.post("/tasks/with-documents", response_model=TaskOut)
@@ -301,7 +296,7 @@ async def create_my_task_with_documents(
         db.rollback()
         raise HTTPException(status_code=400, detail="The task and its documents were not saved")
     db.refresh(task)
-    return TaskOut.model_validate(task)
+    return TaskService(db).present(task)
 
 
 @router.put("/tasks/{task_id}")
@@ -314,7 +309,7 @@ def update_my_task(task_id: int, payload: TaskUpdate, user: User = Depends(requi
         task_id, payload.model_dump(exclude_unset=True), user, employee_owned=True
     )
     db.commit()
-    return TaskOut.model_validate(updated)
+    return TaskService(db).present(updated)
 
 
 @router.post("/tasks/{task_id}/checklist/{item_id}/toggle")
@@ -323,9 +318,10 @@ def toggle_checklist(task_id: int, item_id: int, completed: bool = True, user: U
     task = db.get(Task, task_id)
     if not task or task.assigned_employee_id != employee.id:
         raise_violation(db, "task_not_found", status_code=404)
-    TaskService(db).toggle_checklist_item(item_id, completed, user, task_id)
+    item = TaskService(db).toggle_checklist_item(item_id, completed, user, task_id)
     db.commit()
-    return {"status": "ok"}
+    task = db.get(Task, task_id)
+    return {"status": "ok", "id": item.id, "is_completed": item.is_completed, "progress": task.progress if task else 0}
 
 
 @router.post("/tasks/{task_id}/timer/start")
@@ -425,10 +421,7 @@ def my_performance(user: User = Depends(require_employee), db: Session = Depends
             {"period_end": str(s.period_end), "total_score": scored_total(s), "breakdown": presented_breakdown(s)}
             for s in scores
         ],
-        "evaluations": [
-            {"score": e.score, "comments": e.comments, "period_end": str(e.period_end)}
-            for e in evaluations
-        ],
+        "evaluations": __import__("app.services.evaluations", fromlist=["history"]).history(db, employee.id, private=False),
     }
 
 

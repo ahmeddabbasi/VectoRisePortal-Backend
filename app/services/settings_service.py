@@ -98,6 +98,10 @@ DEFAULT_SETTINGS = {
     "document_max_mb": ("10", "Maximum task document size in MB"),
 
     "document_max_per_kind": ("5", "Maximum instruction or submission files on one task"),
+    "chat_file_max_mb": ("10", "Maximum chat attachment size in MB"),
+    "chat_files_per_message": ("5", "Maximum files on one chat message"),
+    "chat_uploads_per_minute": ("20", "Chat uploads allowed per person each minute"),
+    "chat_edit_window_minutes": ("15", "Minutes a person can edit or delete their own chat message"),
 
     "manual_break_minutes": ("25", "Manual break allowance per Pakistan day"),
     "engagement_window_minutes": ("45", "Minutes between portal visits before idle starts"),
@@ -273,6 +277,22 @@ class SettingsService:
                 upper = 25
             elif key == "document_max_per_kind":
                 upper = 20
+            elif key == "chat_file_max_mb":
+                upper = 25
+                if number < 1:
+                    raise HTTPException(status_code=400, detail="Chat files must allow at least 1 MB")
+            elif key == "chat_files_per_message":
+                upper = 10
+                if number < 1:
+                    raise HTTPException(status_code=400, detail="A chat message must allow at least 1 file")
+            elif key == "chat_uploads_per_minute":
+                upper = 60
+                if number < 1:
+                    raise HTTPException(status_code=400, detail="The chat upload limit must be at least 1")
+            elif key == "chat_edit_window_minutes":
+                upper = 1440
+                if number < 1:
+                    raise HTTPException(status_code=400, detail="The chat edit window must be at least 1 minute")
             elif key == "engagement_window_minutes":
                 upper = 180
                 if number < 5:

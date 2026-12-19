@@ -16,6 +16,17 @@ from app.models.weekly_schedule import WeeklySchedule, WeeklyScheduleDay
 from app.models.work_presence import WorkSegment
 from app.services.attendance_evaluation import _minutes_between, classify
 from app.services.hierarchy import HierarchyService
+from app.services.task_lateness import completion_day, due_date_for, is_completed_late
+
+
+def _task_on_time(task) -> bool:
+    due = due_date_for(task)
+    day = completion_day(task)
+    return bool(task.status == "completed" and due and day and day <= due)
+
+
+def _task_completed_late(task) -> bool:
+    return is_completed_late(task)
 
 
 def allowed_employee_ids(db: Session, user: User, employee_id: int | None, team: bool) -> list[int] | None:
@@ -234,7 +245,8 @@ def week_pack(db: Session, employee: Employee, week: date) -> dict:
         "tasks": {
             "assigned": len(in_week),
             "completed": sum(1 for task in in_week if task.status == "completed"),
-            "on_time": sum(1 for task in in_week if task.status == "completed" and task.completed_at and task.due_date and as_utc(task.completed_at).date() <= task.due_date),
+            "on_time": sum(1 for task in in_week if task.status == "completed" and _task_on_time(task)),
+            "completed_late": sum(1 for task in in_week if _task_completed_late(task)),
             "overdue": sum(1 for task in in_week if task.due_date and task.due_date < end and task.status not in {"completed", "cancelled"}),
             "average_rating": round(sum(ratings) / len(ratings), 1) if ratings else None,
             "reviews": reviews,
@@ -278,7 +290,8 @@ def _task_rows(db: Session, tasks: list[Task]) -> tuple[list[dict], list[dict]]:
         items.append({
             "title": task.title,
             "due": task.due_date.isoformat() if task.due_date else None,
-            "status": task.status,
+            "status": "completed late" if _task_completed_late(task) else task.status,
+            "late_label": __import__("app.services.task_lateness", fromlist=["task_timing"]).task_timing(task)["late_label"],
             "rating": latest.rating if latest else None,
             "comment": latest.comments if latest else None,
             "reviewer": reviewer_name(latest.reviewer_user_id) if latest else None,

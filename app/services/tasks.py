@@ -180,16 +180,39 @@ class TaskService:
             data.pop("estimated_minutes", None)
             if data.get("status") and data["status"] not in EMPLOYEE_TASK_STATUSES:
                 raise HTTPException(status_code=400, detail="That status cannot be set on your own task")
-        previous = {"status": task.status, "due_date": task.due_date, "notes": task.notes}
+            data.pop("assigned_employee_id", None)
+        from app.services.revisions import bump_version, record_revision
+        from app.services.task_lateness import is_overdue
+
+        if task.completed_at and data.get("due_date") and data.get("due_date") != task.due_date:
+            data = {**data}
+        previous = {
+            "status": task.status,
+            "due_date": str(task.due_date) if task.due_date else None,
+            "notes": task.notes,
+            "title": task.title,
+            "assigned_employee_id": task.assigned_employee_id,
+        }
+        bump_version(task, data.pop("version", None))
+        delay_reason = data.pop("delay_reason", None)
+        if not employee_owned and data.get("assigned_employee_id"):
+            task.assigned_employee_id = data.pop("assigned_employee_id")
         for field in ["title", "description", "priority", "due_date", "estimated_minutes", "status", "progress", "notes"]:
             if field in data and data[field] is not None:
                 setattr(task, field, data[field])
         if data.get("status") == TaskStatus.IN_PROGRESS and not task.started_at:
             task.started_at = now_utc()
+        completing = data.get("status") == TaskStatus.COMPLETED and not task.completed_at
         if data.get("status") == TaskStatus.COMPLETED:
-            task.completed_at = now_utc()
+            if not task.completed_at:
+                task.completed_at = now_utc()
+                task.due_date_at_completion = task.due_date
+                task.completed_late = bool(task.due_date and today_pkt() > task.due_date)
+                if delay_reason:
+                    task.delay_reason = str(delay_reason)[:500]
+            task.status = TaskStatus.COMPLETED
             task.progress = 100
-        if task.due_date and task.due_date < today_pkt() and task.status not in {TaskStatus.COMPLETED, TaskStatus.CANCELLED}:
+        elif task.status not in {TaskStatus.COMPLETED, TaskStatus.CANCELLED} and is_overdue(task):
             task.status = TaskStatus.OVERDUE
             self.exceptions.create(
                 task.assigned_employee_id,
@@ -200,11 +223,37 @@ class TaskService:
                 task.id,
             )
         if user:
+            task.edited_at = now_utc()
+            task.edited_by_id = user.id
             self.audit.log("task_updated", user, "task", task.id, {"status": previous["status"]}, {"status": task.status, "progress": task.progress})
             from app.services.activity_log import ActivityLogService
 
             ActivityLogService(self.db).task_changes(user, task, previous)
+            record_revision(
+                self.db,
+                user,
+                "task",
+                task.id,
+                task.version,
+                previous,
+                {
+                    "status": task.status,
+                    "due_date": str(task.due_date) if task.due_date else None,
+                    "notes": task.notes,
+                    "title": task.title,
+                    "assigned_employee_id": task.assigned_employee_id,
+                },
+            )
+            if completing and task.completed_late:
+                self._notify_late(task, user)
         return task
+
+    def _notify_late(self, task: Task, user: User) -> None:
+        notes = NotificationService(self.db)
+        label = task.title
+        notes.notify_admins("Task completed late", f"{label} was completed after its due date.", "task", "/admin/tasks")
+        if task.assigned_by_id and task.assigned_by_id != user.id:
+            notes.create(task.assigned_by_id, "Task completed late", f"{label} was completed after its due date.", "task", "/employee/team")
 
     def toggle_checklist_item(self, item_id: int, completed: bool, user: User | None = None, task_id: int | None = None):
         item = self.db.get(TaskChecklistItem, item_id)
@@ -265,6 +314,22 @@ class TaskService:
             q = q.limit(limit)
         return q.all()
 
+    def present(self, task: Task):
+        from app.schemas.hrm import ChecklistItemOut, TaskOut
+        from app.services.task_lateness import task_timing
+
+        out = TaskOut.model_validate(task)
+        timing = task_timing(task)
+        out.overdue = timing["overdue"]
+        out.completed_late = timing["completed_late"]
+        out.late_label = timing["late_label"]
+        out.display_status = timing["display_status"]
+        out.delay_reason = timing["delay_reason"]
+        out.version = timing["version"]
+        items = sorted(task.checklist_items or [], key=lambda item: item.sort_order)
+        out.checklist_items = [ChecklistItemOut.model_validate(item) for item in items]
+        return out
+
     def list_tasks_due_today(self, employee_id: int, limit: int = 10) -> list[Task]:
         today = today_pkt()
         active_statuses = [
@@ -304,6 +369,7 @@ class TaskService:
         if employee_id:
             q = q.filter(Task.assigned_employee_id == employee_id)
         total, overdue, active, completed_today, completed, in_progress = q.one()
+        overdue = self._overdue_count(employee_id)
         return {
             "total": int(total or 0),
             "completed": int(completed or 0),
@@ -331,6 +397,14 @@ class TaskService:
             "total": int(total or 0),
             "completed": int(completed or 0),
             "pending": int(pending or 0),
-            "overdue": int(overdue or 0),
+            "overdue": self._overdue_count(employee_id),
             "due_today": int(due_today or 0),
         }
+
+    def _overdue_count(self, employee_id: int | None = None) -> int:
+        from app.services.task_lateness import is_overdue
+
+        query = self.db.query(Task)
+        if employee_id:
+            query = query.filter(Task.assigned_employee_id == employee_id)
+        return sum(1 for task in query.all() if is_overdue(task))

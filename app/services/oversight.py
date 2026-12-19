@@ -161,7 +161,7 @@ def _on_time(dialect: str = "sqlite"):
         completed_day = func.substr(cast(func.timezone("Asia/Karachi", Task.completed_at), String), 1, 10)
     else:
         completed_day = func.substr(func.datetime(Task.completed_at, "+5 hours"), 1, 10)
-    due_day = func.substr(cast(Task.due_date, String), 1, 10)
+    due_day = func.substr(cast(func.coalesce(Task.due_date_at_completion, Task.due_date), String), 1, 10)
     return and_(Task.status == "completed", Task.due_date.isnot(None), Task.completed_at.isnot(None), completed_day <= due_day)
 
 

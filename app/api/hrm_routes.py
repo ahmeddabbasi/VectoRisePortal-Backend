@@ -132,13 +132,7 @@ def list_all_tasks(
     _: User = Depends(require_admin),
 ):
     tasks = TaskService(db).list_tasks(employee_id, status)
-    result = []
-    for task in tasks:
-        out = TaskOut.model_validate(task)
-        items = sorted(task.checklist_items, key=lambda i: i.sort_order)
-        out.checklist_items = [ChecklistItemOut.model_validate(i) for i in items]
-        result.append(out)
-    return result
+    return [TaskService(db).present(task) for task in tasks]
 
 
 @router.post("/tasks/{task_id}/documents")
@@ -190,28 +184,28 @@ def create_task(payload: TaskCreate, db: Session = Depends(get_db), admin: User 
     task = TaskService(db).create_task(payload.model_dump(), admin)
     db.commit()
     db.refresh(task)
-    return TaskOut.model_validate(task)
+    return TaskService(db).present(task)
 
 
 @router.put("/tasks/{task_id}", response_model=TaskOut)
 def update_task(task_id: int, payload: TaskUpdate, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
     task = TaskService(db).update_task(task_id, payload.model_dump(exclude_unset=True), admin)
     db.commit()
-    return TaskOut.model_validate(task)
+    return TaskService(db).present(task)
 
 
 @router.post("/tasks/{task_id}/approve", response_model=TaskOut)
 def approve_task(task_id: int, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
     task = TaskService(db).approve_task(task_id, admin)
     db.commit()
-    return TaskOut.model_validate(task)
+    return TaskService(db).present(task)
 
 
 @router.post("/tasks/{task_id}/reject", response_model=TaskOut)
 def reject_task(task_id: int, payload: TaskReject, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
     task = TaskService(db).reject_task(task_id, admin, payload.reason)
     db.commit()
-    return TaskOut.model_validate(task)
+    return TaskService(db).present(task)
 
 
 @router.get("/schedules")

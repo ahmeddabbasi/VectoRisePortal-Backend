@@ -208,7 +208,7 @@ def _story(pack: dict, width: float) -> list:
     story.append(Paragraph("Work output", styles["section"]))
     story.append(Paragraph(
         f"Assigned {int(tasks.get('assigned') or 0)} · Completed {int(tasks.get('completed') or 0)} · "
-        f"On time {int(tasks.get('on_time') or 0)} · Overdue {int(tasks.get('overdue') or 0)}",
+        f"On time {int(tasks.get('on_time') or 0)} · Completed late {int(tasks.get('completed_late') or 0)} · Overdue {int(tasks.get('overdue') or 0)}",
         styles["body"],
     ))
     items = list(tasks.get("items") or [])

@@ -105,3 +105,20 @@ def task_document(filename: str, user: User = Depends(get_current_user), db: Ses
             "X-Content-Type-Options": "nosniff",
         },
     )
+
+
+@router.get("/chat/{attachment_id}")
+def chat_attachment(attachment_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.services.chat_files import load_chat_attachment
+
+    row = load_chat_attachment(db, user, attachment_id)
+    download_name = _SAFE_NAME.sub("", row.original_name).strip() or row.stored_name
+    return Response(
+        content=bytes(row.content),
+        media_type=row.content_type or "application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{download_name}"',
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )

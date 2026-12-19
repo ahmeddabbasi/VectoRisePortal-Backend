@@ -3,6 +3,7 @@ from app.models.activity_log import ActivityLog
 from app.models.oversight_alert import OversightAlert
 from app.models.announcement import Announcement
 from app.models.chat import ChatConversation, ChatMessage, ChatParticipant
+from app.models.chat_attachment import ChatAttachment
 from app.models.attendance_record import AttendanceRecord
 from app.models.audit_log import AuditLog
 from app.models.data_source import DataSource
@@ -12,6 +13,9 @@ from app.models.error_report import ErrorReport
 from app.models.task_document import TaskDocument
 from app.models.exception_record import ExceptionRecord
 from app.models.hr_evaluation import HREvaluation
+from app.models.hr_evaluation_revision import HREvaluationRevision
+from app.models.idempotency import IdempotencyRecord
+from app.models.record_revision import RecordRevision
 from app.models.lead import Lead
 from app.models.notification import Notification
 from app.models.push_subscription import PushSubscription
@@ -41,6 +45,7 @@ __all__ = [
     "ChatConversation",
     "ChatMessage",
     "ChatParticipant",
+    "ChatAttachment",
     "AttendanceRecord",
     "AuditLog",
     "DataSource",
@@ -49,6 +54,9 @@ __all__ = [
     "Employee",
     "ExceptionRecord",
     "HREvaluation",
+    "HREvaluationRevision",
+    "IdempotencyRecord",
+    "RecordRevision",
     "Lead",
     "Notification",
     "PushSubscription",

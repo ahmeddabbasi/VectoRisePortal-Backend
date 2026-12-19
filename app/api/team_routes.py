@@ -64,7 +64,7 @@ def person_profile(employee_id: int, user: User = Depends(get_current_user), db:
 def report_tasks(employee_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     HierarchyService(db).require_leads(user, employee_id)
     tasks = TaskService(db).list_tasks(employee_id)
-    return [TaskOut.model_validate(task) for task in tasks]
+    return [TaskService(db).present(task) for task in tasks]
 
 
 @router.post("/reports/{employee_id}/tasks", response_model=TaskOut)
@@ -80,7 +80,7 @@ def assign_task(
     task = TaskService(db).create_task(data, user)
     db.commit()
     db.refresh(task)
-    return TaskOut.model_validate(task)
+    return TaskService(db).present(task)
 
 
 @router.post("/reports/{employee_id}/tasks/with-instructions")
@@ -151,7 +151,7 @@ async def assign_task_with_instructions(
         db.rollback()
         raise HTTPException(status_code=400, detail="The task and its instruction files were not saved")
     db.refresh(task)
-    return TaskOut.model_validate(task)
+    return TaskService(db).present(task)
 
 
 @router.post("/tasks/{task_id}/instructions")
@@ -318,20 +318,10 @@ def review_performance(
     HierarchyService(db).require_leads(user, employee_id)
     if payload.period_end < payload.period_start:
         raise HTTPException(status_code=400, detail="The review period end is before the start")
-    evaluation = HREvaluation(
-        employee_id=employee_id,
-        evaluator_id=user.id,
-        period_start=payload.period_start,
-        period_end=payload.period_end,
-        score=payload.score,
-        comments=payload.comments,
-        evidence=payload.evidence,
-    )
-    db.add(evaluation)
-    db.flush()
-    AuditService(db).log("hr_evaluation_created", user, "hr_evaluation", employee_id, None, {"score": payload.score})
-    from app.services.activity_log import ActivityLogService
+    from app.services.evaluations import create_evaluation as save_evaluation
 
-    ActivityLogService(db).performance_review(user, evaluation)
+    payload.employee_id = employee_id
+    evaluation = save_evaluation(db, user, payload)
+    AuditService(db).log("hr_evaluation_created", user, "hr_evaluation", employee_id, None, {"score": payload.score})
     db.commit()
     return {"id": evaluation.id, "period_end": str(evaluation.period_end or today_pkt())}
