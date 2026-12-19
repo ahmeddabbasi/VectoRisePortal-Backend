@@ -68,7 +68,7 @@ def presence(user: User = Depends(get_current_user), db: Session = Depends(get_d
     employee = _employee(user, db)
     service = PresenceService(db)
     snapshot = service.snapshot(employee, user=user)
-    snapshot["timeline"] = service.timeline(employee.id, today_pkt())
+    snapshot["timeline"] = service.timeline(employee.id, date.fromisoformat(snapshot["work_date"]) if snapshot.get("work_date") else today_pkt())
     db.commit()
     return snapshot
 

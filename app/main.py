@@ -16,6 +16,7 @@ from app.api.media_routes import router as media_router
 from app.api.notification_routes import router as notification_router
 from app.api.hrm_routes import router as hrm_router
 from app.api.team_routes import router as team_router
+from app.api.time_routes import router as time_router
 from app.api.attendance_routes import router as attendance_router
 from app.api.oversight_routes import router as oversight_router
 from app.api.project_routes import router as project_router
@@ -120,8 +121,8 @@ app.add_middleware(
     allow_origin_regex=r"https://vecto-rise-portal-frontend[a-z0-9-]*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "If-Match"],
-    expose_headers=["Content-Disposition", "X-Report-Failures"],
+    allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "If-Match", "If-None-Match"],
+    expose_headers=["Content-Disposition", "X-Report-Failures", "ETag"],
 )
 
 
@@ -140,6 +141,29 @@ async def security_headers(request, call_next):
     return response
 
 
+@app.middleware("http")
+async def safe_get_etag(request, call_next):
+    response = await call_next(request)
+    if request.method != "GET" or not request.url.path.startswith("/api/") or response.status_code != 200:
+        return response
+    content_type = response.headers.get("content-type", "")
+    if "application/json" not in content_type:
+        return response
+    import hashlib
+    from starlette.responses import Response
+
+    body = b""
+    async for chunk in response.body_iterator:
+        body += chunk
+    etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+    headers = {key: value for key, value in response.headers.items() if key.lower() not in {"content-length", "etag", "cache-control"}}
+    headers["ETag"] = etag
+    headers["Cache-Control"] = "private, max-age=0, must-revalidate"
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return Response(content=body, status_code=200, headers=headers, media_type=response.media_type)
+
+
 app.include_router(account_router)
 app.include_router(auth_router)
 app.include_router(admin_router)
@@ -149,6 +173,7 @@ app.include_router(chat_router)
 app.include_router(notification_router)
 app.include_router(media_router)
 app.include_router(team_router)
+app.include_router(time_router)
 app.include_router(oversight_router)
 app.include_router(attendance_router)
 app.include_router(project_router)

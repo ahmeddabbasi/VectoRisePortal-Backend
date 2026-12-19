@@ -38,6 +38,23 @@ def _name(db: Session, user_id: int) -> str:
     return user.email if user else "Evaluator"
 
 
+def _stored_work_time(row: HREvaluation) -> dict | None:
+    raw = getattr(row, "work_time_json", None)
+    if not raw:
+        return None
+    try:
+        loaded = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def _save_work_time(db: Session, row: HREvaluation) -> None:
+    from app.services.work_time import period_summary
+
+    row.work_time_json = json.dumps(period_summary(db, row.employee_id, row.period_start, row.period_end), sort_keys=True)
+
+
 def evaluation_view(db: Session, row: HREvaluation, *, private: bool) -> dict:
     payload = {
         "id": row.id,
@@ -60,6 +77,7 @@ def evaluation_view(db: Session, row: HREvaluation, *, private: bool) -> dict:
         "unread": row.viewed_at is None,
         "updated": bool(row.updated_at) and (row.viewed_at is None or (row.updated_at and row.viewed_at < row.updated_at)),
         "version": int(getattr(row, "version", 1) or 1),
+        "work_time": _stored_work_time(row),
     }
     if private:
         payload["private_notes"] = row.private_notes
@@ -104,6 +122,7 @@ def create_evaluation(db: Session, actor: User, payload) -> HREvaluation:
     )
     db.add(row)
     db.flush()
+    _save_work_time(db, row)
     ActivityLogService(db).performance_review(actor, row)
     _notify(db, row)
     return row
@@ -137,6 +156,8 @@ def update_evaluation(db: Session, actor: User, evaluation_id: int, payload) -> 
     if not changes:
         return row
     bump_version(row, getattr(payload, "version", None))
+    if "period_start" in changes or "period_end" in changes or not row.work_time_json:
+        _save_work_time(db, row)
     row.updated_at = now_utc()
     db.add(
         HREvaluationRevision(

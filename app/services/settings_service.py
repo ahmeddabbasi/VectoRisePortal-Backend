@@ -109,6 +109,7 @@ DEFAULT_SETTINGS = {
     "engagement_confirm_seconds": ("120", "Seconds a return must last before idle ends"),
     "engagement_ping_seconds": ("60", "Minimum seconds between engagement pings"),
     "engagement_tracking_enabled": ("true", "Count idle when a checked-in employee does not visit the portal"),
+    "long_shift_review_hours": ("16", "Hours after which a shift is flagged for review"),
     "late_checkout_threshold_minutes": ("60", "Minutes after the shift end before a check-out is late"),
     "overtime_cap_minutes": ("120", "Minutes after the shift end that still count as work"),
     "open_shift_buffer_minutes": ("120", "Extra minutes after the shift end before a missing check-out is raised"),

@@ -107,11 +107,13 @@ def chart_series(db: Session, user: User, start: date, end: date, employee_id: i
             row["present"] += 1
         if bucket == "late":
             row["present"] += 1
-        segments = _segment_minutes(db, record.employee_id, record.work_date)
-        row["worked_minutes"] += segments["work"] or (record.total_minutes or 0)
-        row["idle_minutes"] += segments["idle"]
-        row["break_minutes"] += segments["break"]
-        row["legacy_minutes"] += segments["legacy"]
+        from app.services.work_time import record_breakdown
+
+        breakdown = record_breakdown(db, record)
+        row["worked_minutes"] += breakdown["worked_minutes"]
+        row["idle_minutes"] += breakdown["idle_minutes"]
+        row["break_minutes"] += breakdown["break_minutes"]
+        row["legacy_minutes"] += breakdown["legacy_minutes"]
         row["scheduled_minutes"] += _minutes_between(record.scheduled_start_time, record.scheduled_end_time)
         if record.check_in_at and record.scheduled_start_time:
             scheduled = datetime.combine(record.work_date, _clock(record.scheduled_start_time))
@@ -187,9 +189,16 @@ def week_pack(db: Session, employee: Employee, week: date) -> dict:
     for offset in range(7):
         day = start + timedelta(days=offset)
         record = records.get(day)
-        segments = _segment_minutes(db, employee.id, day)
+        from app.services.work_time import record_breakdown
+
+        breakdown = record_breakdown(db, record) if record else None
+        segments = {
+            "idle": breakdown["idle_minutes"] if breakdown else 0,
+            "break": breakdown["break_minutes"] if breakdown else 0,
+            "legacy": breakdown["legacy_minutes"] if breakdown else 0,
+        }
         bucket = classify(record) if record else "no_schedule"
-        worked = segments["work"] or (record.total_minutes if record and record.total_minutes else 0)
+        worked = breakdown["worked_minutes"] if breakdown else 0
         if bucket in summary:
             summary[bucket] += 1
         summary["worked_minutes"] += worked
@@ -200,7 +209,7 @@ def week_pack(db: Session, employee: Employee, week: date) -> dict:
             "date": day.isoformat(),
             "shift": f"{record.scheduled_start_time}–{record.scheduled_end_time}" if record and record.scheduled_start_time and record.scheduled_end_time else "—",
             "check_in": format_pkt(record.check_in_at) if record and record.check_in_at else "—",
-            "check_out": format_pkt(record.check_out_at) if record and record.check_out_at else "—",
+            "check_out": (format_pkt(record.check_out_at) + (" +1 day" if breakdown and (breakdown.get("checkout_label") or "").endswith("+1 day") else "")) if record and record.check_out_at else "—",
             "worked_minutes": worked,
             "break_minutes": segments["break"],
             "idle_minutes": segments["idle"],
@@ -215,6 +224,7 @@ def week_pack(db: Session, employee: Employee, week: date) -> dict:
             "scheduled_start_minutes": _clock_minutes(record.scheduled_start_time if record else None),
             "check_in_minutes": _pkt_minutes(record.check_in_at if record else None),
             "check_out_minutes": _pkt_minutes(record.check_out_at if record else None),
+            "checkout_next_day": bool(breakdown and (breakdown.get("checkout_label") or "").endswith("+1 day")),
             "grace_minutes": int(record.grace_minutes or 0) if record else 0,
             "unscheduled": bool(getattr(record, "unscheduled_day", False)) if record else False,
         })

@@ -1297,7 +1297,10 @@ def _shown_clock(day: dict, field: str) -> str:
         return "—"
     key = "check_in_minutes" if field == "check_in" else "check_out_minutes"
     if isinstance(day.get(key), int):
-        return _clock(day[key])
+        label = _clock(day[key])
+        if field == "check_out" and day.get("checkout_next_day"):
+            return f"{label} +1 day"
+        return label
     text = str(day.get(field) or "—")
     if "," in text:
         text = text.split(",", 1)[1]

@@ -159,6 +159,7 @@ class PresenceService:
         return {
             "status": status if checked_in or (record and record.check_out_at) else "not_working",
             "checked_in": checked_in,
+            "work_date": work_date.isoformat(),
             "anchor_at": now.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
             "worked_seconds": totals["work"],
             "idle_seconds": totals["idle"],

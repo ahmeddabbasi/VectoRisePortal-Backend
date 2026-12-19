@@ -28,5 +28,6 @@ class HREvaluation(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     version: Mapped[int] = mapped_column(Integer, default=1)
+    work_time_json: Mapped[str | None] = mapped_column(Text)
 
     employee: Mapped["Employee"] = relationship(back_populates="hr_evaluations")

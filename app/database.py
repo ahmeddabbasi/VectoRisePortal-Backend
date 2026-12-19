@@ -108,6 +108,16 @@ def _sqlite_add_column_if_missing(table: str, column: str, ddl: str):
 
 
 
+def _ensure_read_indexes():
+    statements = [
+        "CREATE INDEX IF NOT EXISTS ix_work_segments_emp_date ON work_segments (employee_id, work_date)",
+        "CREATE INDEX IF NOT EXISTS ix_notifications_user_created ON notifications (user_id, created_at)",
+    ]
+    with engine.begin() as conn:
+        for ddl in statements:
+            conn.execute(text(ddl))
+
+
 def _ensure_postgres_indexes():
 
     if _db_url.startswith("sqlite"):
@@ -131,6 +141,8 @@ def _ensure_postgres_indexes():
         "CREATE INDEX IF NOT EXISTS ix_chat_msg_conv_created ON chat_messages (conversation_id, created_at)",
 
         "CREATE INDEX IF NOT EXISTS ix_task_assignee_status ON tasks (assigned_employee_id, status)",
+
+        "CREATE INDEX IF NOT EXISTS ix_work_segments_emp_date ON work_segments (employee_id, work_date)",
 
     ]
 
@@ -236,6 +248,7 @@ def migrate_schema():
     _add_column_if_missing("hr_evaluations", "notified_at TIMESTAMP")
     _add_column_if_missing("hr_evaluations", "updated_at TIMESTAMP")
     _add_column_if_missing("hr_evaluations", "version INTEGER NOT NULL DEFAULT 1")
+    _add_column_if_missing("hr_evaluations", "work_time_json TEXT")
     if _db_url.startswith("sqlite"):
         _add_column_if_missing("tasks", "completed_late INTEGER NOT NULL DEFAULT 0")
     else:
@@ -249,6 +262,7 @@ def migrate_schema():
     _add_column_if_missing("chat_messages", "deleted_at TIMESTAMP")
     _add_column_if_missing("chat_messages", "version INTEGER NOT NULL DEFAULT 1")
 
+    _ensure_read_indexes()
     if not _db_url.startswith("sqlite"):
         _ensure_postgres_indexes()
         _promote_timestamptz()

@@ -111,13 +111,18 @@ class AttendanceService:
             detail = f"Left {record.minutes_short} minutes early"
         elif record.overtime_minutes:
             detail = f"Overtime {format_duration(record.overtime_minutes)}"
+        hours_label = format_duration(record.total_minutes)
         if record.check_out_at:
-            headline = f"Checked out at {format_clock(pkt_wall(record.check_out_at).time())}"
+            from app.services.work_time import record_breakdown
+
+            breakdown = record_breakdown(self.db, record)
+            headline = f"Checked out at {breakdown['checkout_label']}"
+            hours_label = breakdown["elapsed_label"]
         return {
             "headline": headline,
             "detail": detail,
             "scheduled": scheduled,
-            "hours_label": format_duration(record.total_minutes),
+            "hours_label": hours_label,
         }
 
     def gate_view(self, employee_id: int) -> dict:

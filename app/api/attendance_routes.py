@@ -58,6 +58,26 @@ def _options(db: Session, user: User, team: bool) -> dict:
     return {"employees": [], "teams": []}
 
 
+def _checkout_pkt(record: AttendanceRecord) -> str:
+    from app.services.work_time import checkout_clock
+
+    if not record.check_out_at:
+        return ""
+    label = format_pkt(record.check_out_at)
+    clock = checkout_clock(record) or ""
+    if clock.endswith("+1 day") and "+1 day" not in label:
+        return f"{label} +1 day"
+    return label
+
+
+def _worked_minutes(db: Session, record: AttendanceRecord) -> int:
+    from app.services.work_time import record_breakdown
+
+    if not record.check_in_at:
+        return 0
+    return record_breakdown(db, record)["worked_minutes"]
+
+
 def _rows(db: Session, user: User, start: date, end: date, employee_id: int | None, team: bool, status: str | None, search: str | None, team_lead_id: int | None = None) -> list[dict]:
     allowed = _scope(db, user, employee_id, team, team_lead_id)
     query = db.query(AttendanceRecord).filter(AttendanceRecord.work_date >= start, AttendanceRecord.work_date <= end)
@@ -84,8 +104,8 @@ def _rows(db: Session, user: User, start: date, end: date, employee_id: int | No
             "check_in_at": as_utc_iso(record.check_in_at) if record.check_in_at else None,
             "check_out_at": as_utc_iso(record.check_out_at) if record.check_out_at else None,
             "check_in_pkt": format_pkt(record.check_in_at) if record.check_in_at else "",
-            "check_out_pkt": format_pkt(record.check_out_at) if record.check_out_at else "",
-            "worked_minutes": record.total_minutes or 0,
+            "check_out_pkt": _checkout_pkt(record),
+            "worked_minutes": _worked_minutes(db, record),
             "scheduled_minutes": _minutes_between(record.scheduled_start_time, record.scheduled_end_time),
             "status": record.status,
             "bucket": bucket,
