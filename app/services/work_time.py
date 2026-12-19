@@ -83,12 +83,16 @@ def record_breakdown(db: Session, record: AttendanceRecord | None, now: datetime
     elapsed_seconds = _seconds(start, end)
 
     if segments is None:
-        segments = (
-            db.query(WorkSegment)
-            .filter(WorkSegment.employee_id == record.employee_id, WorkSegment.work_date == record.work_date)
-            .order_by(WorkSegment.started_at)
-            .all()
-        )
+        cached = db.info.get("segment_map")
+        if cached is not None:
+            segments = cached.get((record.employee_id, record.work_date), [])
+        else:
+            segments = (
+                db.query(WorkSegment)
+                .filter(WorkSegment.employee_id == record.employee_id, WorkSegment.work_date == record.work_date)
+                .order_by(WorkSegment.started_at)
+                .all()
+            )
 
     break_seconds = 0
     idle_seconds = 0
@@ -178,16 +182,47 @@ def load_segments(db: Session, employee_ids: list[int], start: date, end: date) 
 
 
 def day_rows(db: Session, employee_ids: list[int] | None, start: date, end: date, now: datetime | None = None) -> list[dict]:
-    query = db.query(AttendanceRecord).filter(AttendanceRecord.work_date >= start, AttendanceRecord.work_date <= end)
-    if employee_ids is not None:
-        query = query.filter(AttendanceRecord.employee_id.in_(employee_ids or [0]))
-    records = query.order_by(AttendanceRecord.work_date, AttendanceRecord.employee_id).all()
+    from app.core.parallel import run_parallel, with_session
+
+    def load_people():
+        def inner(session: Session):
+            query = (
+                session.query(AttendanceRecord, Employee)
+                .join(Employee, Employee.id == AttendanceRecord.employee_id)
+                .options(joinedload(Employee.department))
+                .filter(AttendanceRecord.work_date >= start, AttendanceRecord.work_date <= end)
+            )
+            if employee_ids is not None:
+                query = query.filter(AttendanceRecord.employee_id.in_(employee_ids or [0]))
+            pairs = query.order_by(AttendanceRecord.work_date, AttendanceRecord.employee_id).all()
+            records = []
+            names = {}
+            for record, person in pairs:
+                if person.department is not None:
+                    _ = person.department.name
+                records.append(record)
+                names[person.id] = person
+            session.expunge_all()
+            return records, names
+
+        return with_session(inner)
+
+    def load_day_segments():
+        def inner(session: Session):
+            query = session.query(WorkSegment).filter(WorkSegment.work_date >= start, WorkSegment.work_date <= end)
+            if employee_ids is not None:
+                query = query.filter(WorkSegment.employee_id.in_(employee_ids or [0]))
+            rows = query.order_by(WorkSegment.started_at).all()
+            grouped: dict[tuple[int, date], list[WorkSegment]] = {}
+            for row in rows:
+                grouped.setdefault((row.employee_id, row.work_date), []).append(row)
+            session.expunge_all()
+            return grouped
+
+        return with_session(inner)
+
+    (records, names), segments = run_parallel([load_people, load_day_segments])
     ids = sorted({row.employee_id for row in records})
-    names = {
-        row.id: row
-        for row in db.query(Employee).options(joinedload(Employee.department)).filter(Employee.id.in_(ids or [0])).all()
-    }
-    segments = load_segments(db, ids, start, end)
     rows = []
     for record in records:
         person = names.get(record.employee_id)

@@ -91,6 +91,9 @@ def end_break(user: User = Depends(get_current_user), db: Session = Depends(get_
 def acknowledge(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     PresenceService(db).acknowledge(user)
     db.commit()
+    from app.core.auth_cache import invalidate_user
+
+    invalidate_user(user.email, user.id)
     return {"acknowledged": True, "presence_acknowledged": True}
 
 

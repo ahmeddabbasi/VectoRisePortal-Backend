@@ -559,6 +559,46 @@ class AttendanceService:
             "missing_checkout": missing_checkout,
         }
 
+    def today_summary_merged(self) -> dict:
+        from sqlalchemy import case, func, literal, select, union_all
+
+        today = today_pkt()
+        rows = self.db.execute(
+            union_all(
+                select(
+                    literal("total").label("metric"),
+                    func.count(Employee.id).label("value"),
+                ).where(Employee.status == "active"),
+                select(
+                    literal("present").label("metric"),
+                    func.coalesce(func.sum(case((AttendanceRecord.check_in_at.isnot(None), 1), else_=0)), 0),
+                ).where(AttendanceRecord.work_date == today),
+                select(
+                    literal("late").label("metric"),
+                    func.coalesce(func.sum(case((AttendanceRecord.check_in_status == AttendanceStatus.LATE, 1), else_=0)), 0),
+                ).where(AttendanceRecord.work_date == today),
+                select(
+                    literal("absent").label("metric"),
+                    func.coalesce(func.sum(case((AttendanceRecord.status == AttendanceStatus.ABSENT, 1), else_=0)), 0),
+                ).where(AttendanceRecord.work_date == today),
+                select(
+                    literal("working").label("metric"),
+                    func.coalesce(func.sum(case((AttendanceRecord.check_in_at.isnot(None) & AttendanceRecord.check_out_at.is_(None), 1), else_=0)), 0),
+                ).where(AttendanceRecord.work_date == today),
+            )
+        ).all()
+        values = {metric: int(value or 0) for metric, value in rows}
+        working = values.get("working", 0)
+        return {
+            "date": today.isoformat(),
+            "total_employees": values.get("total", 0),
+            "present": values.get("present", 0),
+            "absent": values.get("absent", 0),
+            "late": values.get("late", 0),
+            "currently_working": working,
+            "missing_checkout": working,
+        }
+
     def mark_on_leave(self, employee_id: int, work_date: date, admin: User, reason: str) -> AttendanceRecord:
         record = self.get_or_create_record(employee_id, work_date)
         if record.check_in_at:

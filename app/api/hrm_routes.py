@@ -1,6 +1,6 @@
 from datetime import date
 
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -60,6 +60,13 @@ def list_attendance(
     if late_only:
         records = [row for row in records if row.late_checkout]
     records = records[:limit]
+    from app.services.work_time import load_segments
+
+    ids = sorted({row.employee_id for row in records})
+    range_start = min((row.work_date for row in records), default=start)
+    range_end = max((row.work_date for row in records), default=end)
+    if ids and range_start and range_end:
+        db.info["segment_map"] = load_segments(db, ids, range_start, range_end)
     result = []
     for record in records:
         out = AttendanceRecordEnriched.model_validate(record)
@@ -126,13 +133,21 @@ def resolve_exception(exception_id: int, payload: ExceptionResolve, db: Session 
 
 @router.get("/tasks", response_model=list[TaskOut])
 def list_all_tasks(
+    request: Request,
     employee_id: int | None = None,
     status: str | None = None,
     db: Session = Depends(get_db),
-    _: User = Depends(require_admin),
+    user: User = Depends(require_admin),
 ):
+    from app.core.summary_cache import get_summary, store_summary
+
+    cached = get_summary(user.id, "/api/hrm/tasks", request.url.query)
+    if cached is not None:
+        return cached
     tasks = TaskService(db).list_tasks(employee_id, status)
-    return [TaskService(db).present(task) for task in tasks]
+    payload = [TaskService(db).present(task) for task in tasks]
+    store_summary(user.id, "/api/hrm/tasks", request.url.query, payload)
+    return payload
 
 
 @router.post("/tasks/{task_id}/documents")

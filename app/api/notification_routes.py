@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user
@@ -11,13 +11,30 @@ router = APIRouter(prefix="/api/notifications", tags=["notifications"])
 
 
 @router.get("", response_model=list[NotificationOut])
-def list_notifications(days: int = 3, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return NotificationService(db).list_for_user(user.id, days=days)
+def list_notifications(request: Request, days: int = 3, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.core.summary_cache import get_summary, store_summary
+
+    cached = get_summary(user.id, "/api/notifications", request.url.query)
+    if cached is not None:
+        return cached
+    payload = [
+        NotificationOut.model_validate(row).model_dump(mode="json")
+        for row in NotificationService(db).list_for_user(user.id, days=days)
+    ]
+    store_summary(user.id, "/api/notifications", request.url.query, payload)
+    return payload
 
 
 @router.get("/unread-count")
-def notification_unread_count(days: int = 3, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return {"count": NotificationService(db).unread_count(user.id, days=days)}
+def notification_unread_count(request: Request, days: int = 3, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.core.summary_cache import get_summary, store_summary
+
+    cached = get_summary(user.id, "/api/notifications/unread-count", request.url.query)
+    if cached is not None:
+        return cached
+    payload = {"count": NotificationService(db).unread_count(user.id, days=days)}
+    store_summary(user.id, "/api/notifications/unread-count", request.url.query, payload)
+    return payload
 
 
 @router.post("/read-all")

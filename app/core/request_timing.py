@@ -1,6 +1,7 @@
 """Per-request timing for Server-Timing and slow-request logs."""
 
 import logging
+import threading
 import time
 from contextvars import ContextVar
 
@@ -11,6 +12,8 @@ logger = logging.getLogger("app.timing")
 
 _current: ContextVar[dict | None] = ContextVar("request_timing", default=None)
 _installed = False
+_lock = threading.Lock()
+_pool = {"connects": 0, "checkouts": 0}
 
 
 def install_query_timing() -> None:
@@ -33,11 +36,22 @@ def install_query_timing() -> None:
         if stats is None or started is None:
             return
         elapsed = (time.perf_counter() - started) * 1000
-        stats["queries"] += 1
-        stats["db_ms"] += elapsed
-        if elapsed >= stats["slowest_ms"]:
-            stats["slowest_ms"] = elapsed
-            stats["slowest"] = " ".join(str(statement).split())[:180]
+        with _lock:
+            stats["queries"] += 1
+            stats["db_ms"] += elapsed
+            if elapsed >= stats["slowest_ms"]:
+                stats["slowest_ms"] = elapsed
+                stats["slowest"] = " ".join(str(statement).split())[:180]
+
+    @event.listens_for(Engine, "connect")
+    def on_connect(dbapi_connection, connection_record):
+        with _lock:
+            _pool["connects"] += 1
+
+    @event.listens_for(Engine, "checkout")
+    def on_checkout(dbapi_connection, connection_record, connection_proxy):
+        with _lock:
+            _pool["checkouts"] += 1
 
 
 def begin_request() -> dict:
@@ -48,6 +62,11 @@ def begin_request() -> dict:
 
 def current_stats() -> dict | None:
     return _current.get()
+
+
+def pool_counts() -> dict:
+    with _lock:
+        return dict(_pool)
 
 
 def end_request() -> None:

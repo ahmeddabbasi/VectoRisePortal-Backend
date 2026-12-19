@@ -167,9 +167,29 @@ async def safe_get_etag(request, call_next):
     headers = {key: value for key, value in response.headers.items() if key.lower() not in {"content-length", "etag", "cache-control"}}
     headers["ETag"] = etag
     headers["Cache-Control"] = "private, max-age=0, must-revalidate"
-    if request.headers.get("if-none-match") == etag:
+    incoming = (request.headers.get("if-none-match") or "").strip()
+    candidates = {part.strip() for part in incoming.split(",") if part.strip()}
+    if etag in candidates or etag.strip('"') in {part.strip('"') for part in candidates}:
         return Response(status_code=304, headers=headers)
     return Response(content=body, status_code=200, headers=headers, media_type=response.media_type)
+
+
+@app.middleware("http")
+async def invalidate_read_caches(request, call_next):
+    response = await call_next(request)
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.url.path.startswith("/api/"):
+        from app.core.summary_cache import invalidate_summaries
+
+        invalidate_summaries()
+        if any(token in request.url.path for token in ("/employees", "/auth/", "/presence/acknowledge", "/notification-email")):
+            from app.core.auth_cache import clear_auth_cache
+
+            clear_auth_cache()
+        if "/settings" in request.url.path:
+            from app.services.settings_service import clear_settings_cache
+
+            clear_settings_cache()
+    return response
 
 
 @app.middleware("http")
@@ -267,11 +287,19 @@ def health():
 def health_ready():
     from sqlalchemy import text
 
+    from app.core.ready_cache import get_ready, store_ready
     from app.database import engine
 
+    cached = get_ready()
+    if cached is True:
+        return {"status": "ok"}
+    if cached is False:
+        return JSONResponse(status_code=503, content={"status": "unavailable"})
     try:
         with engine.connect() as connection:
             connection.execute(text("SELECT 1"))
     except Exception:
+        store_ready(False)
         return JSONResponse(status_code=503, content={"status": "unavailable"})
+    store_ready(True)
     return {"status": "ok"}

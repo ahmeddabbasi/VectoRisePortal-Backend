@@ -68,7 +68,13 @@ def time_board(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    from app.core.summary_cache import get_summary, store_summary
+
     begin, finish = _period(start, end)
+    cache_query = f"start={begin.isoformat()}&end={finish.isoformat()}&employee_id={employee_id or ''}&team={team}&search={search or ''}&sort={sort}&page={page}&page_size={page_size}&idle_threshold={idle_threshold}&group={group}"
+    cached = get_summary(user.id, "/api/time/board", cache_query)
+    if cached is not None:
+        return cached
     allowed = _scope(db, user, employee_id, team)
     rows = day_rows(db, allowed, begin, finish)
     needle = (search or "").strip().lower()
@@ -89,7 +95,7 @@ def time_board(
     pages = max(1, (total + page_size - 1) // page_size)
     current = min(page, pages)
     offset = (current - 1) * page_size
-    return {
+    payload = {
         "start": begin.isoformat(),
         "end": finish.isoformat(),
         "group": group,
@@ -99,6 +105,8 @@ def time_board(
         "page": {"items": source[offset:offset + page_size], "total": total, "page": current, "pages": pages},
         "read_only": user.role != "admin",
     }
+    store_summary(user.id, "/api/time/board", cache_query, payload)
+    return payload
 
 
 @router.get("/summary")

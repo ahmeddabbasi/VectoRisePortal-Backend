@@ -95,6 +95,9 @@ def _run_engagement() -> None:
     try:
         PresenceService(db).process_open_checkins()
         db.commit()
+        from app.core.summary_cache import invalidate_summaries
+
+        invalidate_summaries()
     except Exception:
         db.rollback()
         logger.exception("Engagement check failed")

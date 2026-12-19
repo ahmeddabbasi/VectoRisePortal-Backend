@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 from jose import jwt
 from passlib.context import CryptContext
 from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.config import settings
 from app.core.text_guard import normalize_email
@@ -40,6 +40,7 @@ def authenticate_user(db: Session, email: str, password: str) -> User | None:
     normalized = normalize_email(email)
     user = (
         db.query(User)
+        .options(joinedload(User.employee))
         .filter(func.lower(User.email) == normalized, User.is_active.is_(True))
         .first()
     )

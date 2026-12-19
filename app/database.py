@@ -3,6 +3,7 @@ from pathlib import Path
 
 
 from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
@@ -53,9 +54,11 @@ else:
 engine = create_engine(
     _db_url,
     connect_args=connect_args,
-    pool_pre_ping=True,
-    pool_size=5,
-    max_overflow=10,
+    pool_pre_ping=False,
+    pool_recycle=280,
+    pool_size=8,
+    max_overflow=8,
+    pool_use_lifo=True,
 )
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
@@ -72,16 +75,28 @@ class Base(DeclarativeBase):
 
 
 
+def _stale_connection(exc: BaseException) -> bool:
+    if isinstance(exc, (OperationalError, InterfaceError)):
+        return True
+    if isinstance(exc, DBAPIError) and getattr(exc, "connection_invalidated", False):
+        return True
+    text_value = str(exc).lower()
+    return "server closed the connection" in text_value or "connection already closed" in text_value or "ssl connection has been closed" in text_value
+
+
 def get_db():
-
     db = SessionLocal()
-
     try:
-
+        try:
+            db.connection()
+        except Exception as exc:
+            if not _stale_connection(exc):
+                raise
+            db.close()
+            db = SessionLocal()
+            db.connection()
         yield db
-
     finally:
-
         db.close()
 
 

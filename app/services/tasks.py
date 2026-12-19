@@ -1,8 +1,8 @@
 from datetime import date, datetime
 
 from fastapi import HTTPException
-from sqlalchemy import and_, case, func
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy import and_, case, func, select
+from sqlalchemy.orm import Session, joinedload
 
 from app.models.employee import Employee
 from app.models.enums import ExceptionType, TaskStatus
@@ -304,15 +304,15 @@ class TaskService:
         return log
 
     def list_tasks(self, employee_id: int | None = None, status: str | None = None, limit: int | None = 500):
-        q = self.db.query(Task).options(selectinload(Task.checklist_items))
+        stmt = select(Task).options(joinedload(Task.checklist_items))
         if employee_id:
-            q = q.filter(Task.assigned_employee_id == employee_id)
+            stmt = stmt.where(Task.assigned_employee_id == employee_id)
         if status:
-            q = q.filter(Task.status == status)
-        q = q.order_by(Task.due_date.asc().nullslast(), Task.created_at.desc())
+            stmt = stmt.where(Task.status == status)
+        stmt = stmt.order_by(Task.due_date.asc().nullslast(), Task.created_at.desc())
         if limit:
-            q = q.limit(limit)
-        return q.all()
+            stmt = stmt.limit(limit)
+        return list(self.db.scalars(stmt).unique().all())
 
     def present(self, task: Task):
         from app.schemas.hrm import ChecklistItemOut, TaskOut
@@ -358,10 +358,19 @@ class TaskService:
 
     def dashboard_stats(self, employee_id: int | None = None) -> dict:
         today = today_pkt()
+        closed = [TaskStatus.COMPLETED, TaskStatus.CANCELLED, TaskStatus.PENDING_APPROVAL, TaskStatus.REJECTED]
         q = self.db.query(
             func.count(Task.id),
-            func.sum(case((Task.status == TaskStatus.OVERDUE, 1), else_=0)),
-            func.sum(case((Task.status.notin_([TaskStatus.COMPLETED, TaskStatus.CANCELLED, TaskStatus.PENDING_APPROVAL, TaskStatus.REJECTED]), 1), else_=0)),
+            func.sum(case((
+                and_(
+                    Task.status.notin_(closed),
+                    Task.due_date.isnot(None),
+                    Task.completed_at.is_(None),
+                    Task.due_date < today,
+                ),
+                1,
+            ), else_=0)),
+            func.sum(case((Task.status.notin_(closed), 1), else_=0)),
             func.sum(case((and_(Task.completed_at.isnot(None), func.date(Task.completed_at) == today), 1), else_=0)),
             func.sum(case((Task.status == TaskStatus.COMPLETED, 1), else_=0)),
             func.sum(case((Task.status == TaskStatus.IN_PROGRESS, 1), else_=0)),
@@ -369,7 +378,6 @@ class TaskService:
         if employee_id:
             q = q.filter(Task.assigned_employee_id == employee_id)
         total, overdue, active, completed_today, completed, in_progress = q.one()
-        overdue = self._overdue_count(employee_id)
         return {
             "total": int(total or 0),
             "completed": int(completed or 0),

@@ -2,7 +2,7 @@ from datetime import datetime
 
 from fastapi import HTTPException
 from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from app.models.chat import ChatConversation, ChatMessage, ChatParticipant
 from app.models.employee import Employee
@@ -24,81 +24,123 @@ class ChatService:
             raise HTTPException(status_code=403, detail="Not a conversation member")
 
     def list_conversations(self, user_id: int) -> list[dict]:
-        conv_ids = [
-            p.conversation_id
-            for p in self.db.query(ChatParticipant).filter(ChatParticipant.user_id == user_id).all()
-        ]
-        if not conv_ids:
-            return []
+        mine_msg = aliased(ChatParticipant)
+        mine_unread = aliased(ChatParticipant)
+        mine = aliased(ChatParticipant)
+        member = aliased(ChatParticipant)
 
-        conversations = (
-            self.db.query(ChatConversation)
-            .filter(ChatConversation.id.in_(conv_ids))
-            .order_by(ChatConversation.updated_at.desc())
-            .all()
+        ranked = (
+            self.db.query(
+                ChatMessage.conversation_id.label("conversation_id"),
+                ChatMessage.body.label("body"),
+                ChatMessage.created_at.label("created_at"),
+                func.row_number()
+                .over(
+                    partition_by=ChatMessage.conversation_id,
+                    order_by=(ChatMessage.created_at.desc(), ChatMessage.id.desc()),
+                )
+                .label("rn"),
+            )
+            .join(mine_msg, mine_msg.conversation_id == ChatMessage.conversation_id)
+            .filter(mine_msg.user_id == user_id)
+            .subquery()
         )
-
-        participants = (
-            self.db.query(ChatParticipant.conversation_id, ChatParticipant.user_id)
-            .filter(ChatParticipant.conversation_id.in_(conv_ids))
-            .all()
+        last_msg = (
+            self.db.query(ranked.c.conversation_id, ranked.c.body, ranked.c.created_at)
+            .filter(ranked.c.rn == 1)
+            .subquery()
         )
-        participants_by_conv: dict[int, set[int]] = {}
-        user_ids: set[int] = set()
-        for conv_id, uid in participants:
-            participants_by_conv.setdefault(conv_id, set()).add(uid)
-            user_ids.add(uid)
-
-        users = {u.id: u for u in self.db.query(User).filter(User.id.in_(user_ids)).all()}
-        employee_ids = {u.employee_id for u in users.values() if u.employee_id}
-        employees = (
-            {e.id: e.name for e in self.db.query(Employee).filter(Employee.id.in_(employee_ids)).all()}
-            if employee_ids
-            else {}
-        )
-
-        recent_msgs = (
-            self.db.query(ChatMessage)
-            .filter(ChatMessage.conversation_id.in_(conv_ids))
-            .order_by(ChatMessage.conversation_id, ChatMessage.created_at.desc())
-            .all()
-        )
-        last_msg_map: dict[int, ChatMessage] = {}
-        for msg in recent_msgs:
-            if msg.conversation_id not in last_msg_map:
-                last_msg_map[msg.conversation_id] = msg
-
-        unread_rows = (
-            self.db.query(ChatMessage.conversation_id, func.count(ChatMessage.id))
+        unread = (
+            self.db.query(
+                ChatMessage.conversation_id.label("conversation_id"),
+                func.count(ChatMessage.id).label("unread_count"),
+            )
+            .join(mine_unread, mine_unread.conversation_id == ChatMessage.conversation_id)
             .filter(
-                ChatMessage.conversation_id.in_(conv_ids),
+                mine_unread.user_id == user_id,
                 ChatMessage.sender_id != user_id,
                 ChatMessage.read_at.is_(None),
             )
             .group_by(ChatMessage.conversation_id)
+            .subquery()
+        )
+        rows = (
+            self.db.query(
+                ChatConversation.id,
+                ChatConversation.title,
+                ChatConversation.updated_at,
+                member.user_id,
+                User.email,
+                User.role,
+                User.employee_id,
+                Employee.name,
+                last_msg.c.body,
+                last_msg.c.created_at,
+                unread.c.unread_count,
+            )
+            .join(mine, (mine.conversation_id == ChatConversation.id) & (mine.user_id == user_id))
+            .join(member, member.conversation_id == ChatConversation.id)
+            .join(User, User.id == member.user_id)
+            .outerjoin(Employee, Employee.id == User.employee_id)
+            .outerjoin(last_msg, last_msg.c.conversation_id == ChatConversation.id)
+            .outerjoin(unread, unread.c.conversation_id == ChatConversation.id)
+            .order_by(ChatConversation.updated_at.desc(), ChatConversation.id.desc(), member.user_id.asc())
             .all()
         )
-        unread_map = {cid: count for cid, count in unread_rows}
+        if not rows:
+            return []
+
+        grouped: dict[int, dict] = {}
+        order: list[int] = []
+        for (
+            conv_id,
+            title,
+            _updated_at,
+            member_id,
+            email,
+            role,
+            employee_id,
+            employee_name,
+            last_body,
+            last_at,
+            unread_count,
+        ) in rows:
+            bucket = grouped.get(conv_id)
+            if bucket is None:
+                bucket = {
+                    "id": conv_id,
+                    "title": title,
+                    "participant_ids": set(),
+                    "users": {},
+                    "employees": {},
+                    "members": [],
+                    "last_message": last_body,
+                    "last_message_at": last_at.isoformat() if last_at else None,
+                    "unread_count": int(unread_count or 0),
+                }
+                grouped[conv_id] = bucket
+                order.append(conv_id)
+            if member_id in bucket["participant_ids"]:
+                continue
+            bucket["participant_ids"].add(member_id)
+            bucket["users"][member_id] = type("ChatUser", (), {"employee_id": employee_id, "email": email})()
+            if employee_id:
+                bucket["employees"][employee_id] = employee_name
+            name = employee_name if employee_id else email
+            bucket["members"].append({"user_id": member_id, "name": name, "role": role})
 
         result = []
-        for conv in conversations:
-            participant_ids = participants_by_conv.get(conv.id, set())
-            last_msg = last_msg_map.get(conv.id)
-            members = []
-            for uid in participant_ids:
-                u = users.get(uid)
-                if not u:
-                    continue
-                name = employees.get(u.employee_id) if u.employee_id else u.email
-                members.append({"user_id": uid, "name": name, "role": u.role})
+        for conv_id in order:
+            bucket = grouped[conv_id]
             result.append(
                 {
-                    "id": conv.id,
-                    "title": conv.title or self._direct_title(participant_ids, user_id, users, employees),
-                    "participants": members,
-                    "last_message": last_msg.body if last_msg else None,
-                    "last_message_at": last_msg.created_at.isoformat() if last_msg else None,
-                    "unread_count": unread_map.get(conv.id, 0),
+                    "id": conv_id,
+                    "title": bucket["title"]
+                    or self._direct_title(bucket["participant_ids"], user_id, bucket["users"], bucket["employees"]),
+                    "participants": bucket["members"],
+                    "last_message": bucket["last_message"],
+                    "last_message_at": bucket["last_message_at"],
+                    "unread_count": bucket["unread_count"],
                 }
             )
         return result
@@ -344,16 +386,11 @@ class ChatService:
         return user.id if user else None
 
     def unread_total(self, user_id: int) -> int:
-        conv_ids = [
-            p.conversation_id
-            for p in self.db.query(ChatParticipant).filter(ChatParticipant.user_id == user_id).all()
-        ]
-        if not conv_ids:
-            return 0
         return int(
             self.db.query(func.count(ChatMessage.id))
+            .join(ChatParticipant, ChatParticipant.conversation_id == ChatMessage.conversation_id)
             .filter(
-                ChatMessage.conversation_id.in_(conv_ids),
+                ChatParticipant.user_id == user_id,
                 ChatMessage.sender_id != user_id,
                 ChatMessage.read_at.is_(None),
             )

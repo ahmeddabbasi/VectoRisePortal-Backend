@@ -1,3 +1,6 @@
+import threading
+import time
+
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
@@ -6,6 +9,11 @@ from app.core.text_guard import sanitize_untrusted, valid_clock, valid_working_d
 
 
 from app.models.system_setting import SystemSetting
+
+PROCESS_TTL_SECONDS = 45.0
+_process_lock = threading.Lock()
+_process_map: dict[str, str] | None = None
+_process_until = 0.0
 
 
 
@@ -122,8 +130,26 @@ DEFAULT_SETTINGS = {
 
 
 def clear_settings_cache(db: Session | None = None) -> None:
+    global _process_map, _process_until
     if db is not None:
         db.info.pop("settings_map", None)
+    with _process_lock:
+        _process_map = None
+        _process_until = 0.0
+
+
+def _process_settings() -> dict[str, str] | None:
+    with _process_lock:
+        if _process_map is not None and time.monotonic() < _process_until:
+            return dict(_process_map)
+        return None
+
+
+def _store_process_settings(values: dict[str, str]) -> None:
+    global _process_map, _process_until
+    with _process_lock:
+        _process_map = dict(values)
+        _process_until = time.monotonic() + PROCESS_TTL_SECONDS
 
 
 class SettingsService:
@@ -148,6 +174,16 @@ class SettingsService:
 
                 return
 
+            process = _process_settings()
+
+            if process is not None:
+
+                self._cache = process
+
+                self.db.info["settings_map"] = self._cache
+
+                return
+
             rows = self.db.query(SystemSetting).all()
 
             self._cache = {key: val for key, (val, _) in DEFAULT_SETTINGS.items()}
@@ -157,6 +193,8 @@ class SettingsService:
                 self._cache[row.key] = row.value
 
             self.db.info["settings_map"] = self._cache
+
+            _store_process_settings(self._cache)
 
 
 

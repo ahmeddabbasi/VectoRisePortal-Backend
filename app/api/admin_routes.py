@@ -72,10 +72,24 @@ def _employee_out(emp: Employee) -> EmployeeOut:
 
 
 @router.get("/dashboard")
-def admin_dashboard(db: Session = Depends(get_db), _: User = Depends(require_admin)):
-    attendance = AttendanceService(db).today_summary()
-    task_stats = TaskService(db).dashboard_stats()
-    return {
+def admin_dashboard(db: Session = Depends(get_db), user: User = Depends(require_admin)):
+    from app.core.parallel import run_parallel, with_session
+    from app.core.summary_cache import get_summary, store_summary
+
+    cached = get_summary(user.id, "/api/admin/dashboard", "")
+    if cached is not None:
+        return cached
+
+    def load_workforce():
+        return with_session(lambda session: AttendanceService(session).today_summary_merged())
+
+    def load_tasks():
+        from app.services.tasks import TaskService
+
+        return with_session(lambda session: TaskService(session).dashboard_stats())
+
+    attendance, task_stats = run_parallel([load_workforce, load_tasks])
+    payload = {
         "workforce": attendance,
         "tasks": {
             "completed_today": task_stats["completed_today"],
@@ -83,12 +97,26 @@ def admin_dashboard(db: Session = Depends(get_db), _: User = Depends(require_adm
             "total_active": task_stats["total_active"],
         },
     }
+    store_summary(user.id, "/api/admin/dashboard", "", payload)
+    return payload
 
 
 @router.get("/employees", response_model=list[EmployeeOut])
-def list_employees(db: Session = Depends(get_db), _: User = Depends(require_admin)):
-    employees = db.query(Employee).options(joinedload(Employee.department)).order_by(Employee.name).all()
-    return [_employee_out(e) for e in employees]
+def list_employees(db: Session = Depends(get_db), user: User = Depends(require_admin)):
+    from app.core.summary_cache import get_summary, store_summary
+
+    cached = get_summary(user.id, "/api/admin/employees", "")
+    if cached is not None:
+        return cached
+    employees = (
+        db.query(Employee)
+        .options(joinedload(Employee.department), joinedload(Employee.user))
+        .order_by(Employee.name)
+        .all()
+    )
+    payload = [_employee_out(e) for e in employees]
+    store_summary(user.id, "/api/admin/employees", "", payload)
+    return payload
 
 
 @router.post("/employees", response_model=EmployeeOut)
@@ -201,6 +229,10 @@ def update_employee(employee_id: int, payload: EmployeeUpdate, db: Session = Dep
     AuditService(db).log("employee_updated", admin, "employee", employee.id, previous, data)
     db.commit()
     db.refresh(employee)
+    from app.core.auth_cache import invalidate_user
+
+    if user:
+        invalidate_user(user.email, user.id)
     return _employee_out(employee)
 
 

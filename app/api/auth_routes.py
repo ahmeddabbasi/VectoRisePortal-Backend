@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user
@@ -16,7 +16,9 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 
 @router.post("/login", response_model=TokenResponse)
-def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)):
+def login(payload: LoginRequest, request: Request, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+    from app.core.background_writes import persist_login
+
     ip = request.client.host if request.client else "unknown"
     login_guard.check(ip, payload.email)
     user = authenticate_user(db, payload.email, payload.password)
@@ -24,12 +26,8 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
         login_guard.fail(ip, payload.email)
         raise HTTPException(status_code=401, detail="Invalid credentials")
     login_guard.succeed(payload.email)
-    employee = db.get(Employee, user.employee_id) if user.employee_id else None
-    AuditService(db).log("login", user)
-    from app.services.activity_log import ActivityLogService
-
-    ActivityLogService(db).login(user)
-    db.commit()
+    employee = user.employee
+    background_tasks.add_task(persist_login, user.id)
     return TokenResponse(
         access_token=create_access_token(user.email, user.role, user.employee_id, user.token_version or 0),
         role=user.role,
@@ -53,8 +51,13 @@ def _leads_team(db: Session, user: User) -> bool:
 
 @router.get("/me", response_model=UserOut)
 def me(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.core.summary_cache import get_summary, store_summary
+
+    cached = get_summary(user.id, "/api/auth/me", "")
+    if cached is not None:
+        return cached
     employee = db.get(Employee, user.employee_id) if user.employee_id else None
-    return UserOut(
+    payload = UserOut(
         id=user.id,
         email=user.email,
         role=user.role,
@@ -66,6 +69,8 @@ def me(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
         leads_team=_leads_team(db, user),
         presence_acknowledged=presence_acknowledged(user),
     )
+    store_summary(user.id, "/api/auth/me", "", payload)
+    return payload
 
 
 @router.post("/change-password")
@@ -76,6 +81,9 @@ def change_password(payload: PasswordChange, user: User = Depends(get_current_us
     user.token_version = int(user.token_version or 0) + 1
     AuditService(db).log("password_changed", user)
     db.commit()
+    from app.core.auth_cache import invalidate_user
+
+    invalidate_user(user.email, user.id)
     return {
         "status": "ok",
         "access_token": create_access_token(user.email, user.role, user.employee_id, user.token_version),

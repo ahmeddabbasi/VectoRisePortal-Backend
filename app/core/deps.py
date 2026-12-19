@@ -1,4 +1,4 @@
-from fastapi import Depends, HTTPException, status
+from fastapi import BackgroundTasks, Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 from sqlalchemy import func
@@ -13,6 +13,7 @@ bearer_scheme = HTTPBearer(auto_error=False)
 
 
 def get_current_user(
+    background_tasks: BackgroundTasks,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: Session = Depends(get_db),
 ) -> User:
@@ -27,16 +28,35 @@ def get_current_user(
     except (JWTError, TypeError, ValueError):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
 
-    user = (
-        db.query(User)
-        .filter(func.lower(User.email) == str(email).lower(), User.is_active.is_(True))
-        .first()
-    )
-    if not user or int(user.token_version or 0) != token_version:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
-    from app.services.activity_log import ActivityLogService
+    from app.core.auth_cache import get_cached_user, store_user
 
-    ActivityLogService(db).touch_last_active(user)
+    user = get_cached_user(str(email), token_version)
+    if user is not None:
+        from sqlalchemy.orm import make_transient_to_detached
+
+        make_transient_to_detached(user)
+        user = db.merge(user, load=False)
+    else:
+        user = (
+            db.query(User)
+            .filter(func.lower(User.email) == str(email).lower(), User.is_active.is_(True))
+            .first()
+        )
+        if not user or int(user.token_version or 0) != token_version:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
+        store_user(user)
+    if not user or int(user.token_version or 0) != token_version or not user.is_active:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
+    from app.core.background_writes import persist_last_active
+    from app.core.time import as_utc, now_utc
+    from app.services.activity_log import ACTIVE_WINDOW
+
+    now = now_utc()
+    previous = as_utc(user.last_active_at)
+    if not previous or now - previous >= ACTIVE_WINDOW:
+        user.last_active_at = now
+        background_tasks.add_task(persist_last_active, user.id)
+    store_user(user)
     return user
 
 

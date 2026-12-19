@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
@@ -66,12 +66,26 @@ def list_announcements(user: User = Depends(get_current_user), db: Session = Dep
 
 @router.get("/conversations")
 def list_conversations(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return ChatService(db).list_conversations(user.id)
+    from app.core.summary_cache import get_summary, store_summary
+
+    cached = get_summary(user.id, "/api/chat/conversations", "")
+    if cached is not None:
+        return cached
+    payload = ChatService(db).list_conversations(user.id)
+    store_summary(user.id, "/api/chat/conversations", "", payload)
+    return payload
 
 
 @router.get("/unread-count")
 def chat_unread_count(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return {"count": ChatService(db).unread_total(user.id)}
+    from app.core.summary_cache import get_summary, store_summary
+
+    cached = get_summary(user.id, "/api/chat/unread-count", "")
+    if cached is not None:
+        return cached
+    payload = {"count": ChatService(db).unread_total(user.id)}
+    store_summary(user.id, "/api/chat/unread-count", "", payload)
+    return payload
 
 
 @router.post("/read-all")
