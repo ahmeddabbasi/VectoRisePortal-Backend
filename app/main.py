@@ -122,7 +122,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "If-Match", "If-None-Match"],
-    expose_headers=["Content-Disposition", "X-Report-Failures", "ETag"],
+    expose_headers=["Content-Disposition", "X-Report-Failures", "ETag", "Server-Timing"],
 )
 
 
@@ -152,9 +152,17 @@ async def safe_get_etag(request, call_next):
     import hashlib
     from starlette.responses import Response
 
+    import time
+
+    from app.core.request_timing import current_stats
+
     body = b""
+    serialize_started = time.perf_counter()
     async for chunk in response.body_iterator:
         body += chunk
+    stats = current_stats()
+    if stats is not None:
+        stats["serialize_ms"] = (time.perf_counter() - serialize_started) * 1000
     etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
     headers = {key: value for key, value in response.headers.items() if key.lower() not in {"content-length", "etag", "cache-control"}}
     headers["ETag"] = etag
@@ -162,6 +170,25 @@ async def safe_get_etag(request, call_next):
     if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers=headers)
     return Response(content=body, status_code=200, headers=headers, media_type=response.media_type)
+
+
+@app.middleware("http")
+async def request_timing(request, call_next):
+    import time
+
+    from app.core.request_timing import begin_request, end_request, install_query_timing, log_if_slow, server_timing_header
+
+    install_query_timing()
+    stats = begin_request()
+    started = time.perf_counter()
+    try:
+        response = await call_next(request)
+        total_ms = (time.perf_counter() - started) * 1000
+        response.headers["Server-Timing"] = server_timing_header(stats, total_ms)
+        log_if_slow(request.method, request.url.path, response.status_code, stats, total_ms)
+        return response
+    finally:
+        end_request()
 
 
 app.include_router(account_router)

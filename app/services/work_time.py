@@ -7,7 +7,7 @@ subtracted from the engagement totals.
 
 from datetime import date, datetime, timedelta
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.core.time import as_utc, format_clock, format_duration, now_utc, pkt_wall, to_pkt
 from app.models.attendance_record import AttendanceRecord
@@ -183,7 +183,10 @@ def day_rows(db: Session, employee_ids: list[int] | None, start: date, end: date
         query = query.filter(AttendanceRecord.employee_id.in_(employee_ids or [0]))
     records = query.order_by(AttendanceRecord.work_date, AttendanceRecord.employee_id).all()
     ids = sorted({row.employee_id for row in records})
-    names = {row.id: row for row in db.query(Employee).filter(Employee.id.in_(ids or [0])).all()}
+    names = {
+        row.id: row
+        for row in db.query(Employee).options(joinedload(Employee.department)).filter(Employee.id.in_(ids or [0])).all()
+    }
     segments = load_segments(db, ids, start, end)
     rows = []
     for record in records:

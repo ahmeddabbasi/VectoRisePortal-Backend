@@ -121,6 +121,11 @@ DEFAULT_SETTINGS = {
 
 
 
+def clear_settings_cache(db: Session | None = None) -> None:
+    if db is not None:
+        db.info.pop("settings_map", None)
+
+
 class SettingsService:
 
     def __init__(self, db: Session):
@@ -135,6 +140,14 @@ class SettingsService:
 
         if self._cache is None:
 
+            cached = self.db.info.get("settings_map")
+
+            if cached is not None:
+
+                self._cache = cached
+
+                return
+
             rows = self.db.query(SystemSetting).all()
 
             self._cache = {key: val for key, (val, _) in DEFAULT_SETTINGS.items()}
@@ -142,6 +155,8 @@ class SettingsService:
             for row in rows:
 
                 self._cache[row.key] = row.value
+
+            self.db.info["settings_map"] = self._cache
 
 
 
@@ -154,6 +169,8 @@ class SettingsService:
                 self.db.add(SystemSetting(key=key, value=value, description=description))
 
         self._cache = None
+
+        clear_settings_cache(self.db)
 
 
 
@@ -326,5 +343,6 @@ class SettingsService:
         else:
             self.db.add(SystemSetting(key=key, value=cleaned, description=DEFAULT_SETTINGS[key][1]))
         self._cache = None
+        clear_settings_cache(self.db)
 
 
